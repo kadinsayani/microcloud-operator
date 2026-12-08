@@ -250,6 +250,34 @@ class TestPreseed:
         assert doc["systems"][0]["storage"] == {"local": {"path": "/dev/sdc"}}
 
 
+class TestStorageEncryptionNotes:
+    def _notes(self, config, local="", enrolled=""):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.config = config
+        stub._storage_local_path.return_value = local
+        stub._stored.storage_encryption_mode = enrolled
+        return MicroCloudCharm._storage_encryption_notes(stub)
+
+    def test_local_storage_is_reported_unencrypted_in_microceph_mode(self):
+        notes = self._notes({"storage-encryption": "microceph"}, local="/dev/sdb")
+        assert notes == ["local storage not encrypted"]
+
+    def test_nothing_to_report_without_local_storage(self):
+        assert self._notes({"storage-encryption": "microceph"}) == []
+
+    def test_nothing_to_report_without_encryption(self):
+        assert self._notes({"storage-encryption": "none"}, local="/dev/sdb") == []
+
+    def test_a_changed_mode_applies_to_new_units_only(self):
+        notes = self._notes({"storage-encryption": "microceph"}, enrolled="none")
+        assert notes == ["storage encryption change applies to new units only"]
+
+    def test_an_unchanged_mode_is_not_reported(self):
+        assert self._notes({"storage-encrypt": True}, enrolled="microceph") == []
+
+
 class TestEnsureCephEncryption:
     def _ensure(self, config, channels=None, connected=False, error=None):
         from charm import MicroCloudCharm
@@ -687,13 +715,32 @@ options:
 
 
 class TestCheckStorageEncryption:
-    def _check(self, config, warned=False):
+    def _check(self, config, warned=False, initialized=False, enrolled=""):
         from charm import MicroCloudCharm
 
         stub = MagicMock(spec=MicroCloudCharm)
         stub.config = config
         stub._stored.storage_encrypt_warned = warned
-        return MicroCloudCharm._check_storage_encryption(stub), stub
+        stub._stored.storage_encryption_mode = enrolled
+        return MicroCloudCharm._check_storage_encryption(stub, initialized), stub
+
+    def test_records_the_mode_once_joined(self):
+        _, stub = self._check({"storage-encryption": "microceph"}, initialized=True)
+        assert stub._stored.storage_encryption_mode == "microceph"
+
+    def test_does_not_record_before_joining(self):
+        _, stub = self._check({"storage-encryption": "microceph"})
+        assert stub._stored.storage_encryption_mode == ""
+
+    def test_keeps_the_recorded_mode(self):
+        _, stub = self._check(
+            {"storage-encryption": "none"}, initialized=True, enrolled="microceph"
+        )
+        assert stub._stored.storage_encryption_mode == "microceph"
+
+    def test_a_unit_joined_before_the_option_records_what_storage_encrypt_meant(self):
+        _, stub = self._check({"storage-encrypt": True}, initialized=True)
+        assert stub._stored.storage_encryption_mode == "microceph"
 
     def test_default_is_no_problem(self):
         problem, stub = self._check({"storage-encryption": "none", "storage-encrypt": False})

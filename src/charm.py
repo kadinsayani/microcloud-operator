@@ -151,6 +151,9 @@ class MicroCloudCharm(ops.CharmBase):
             lxd_join_since=0.0,
             transient_since=0.0,
             storage_encrypt_warned=False,
+            # The encryption mode the unit's disks were enrolled with, recorded
+            # once it has joined; "" before then.
+            storage_encryption_mode="",
         )
         # Set while a hook reports a transient problem; see _reconcile.
         self._transient_seen = False
@@ -392,7 +395,7 @@ class MicroCloudCharm(ops.CharmBase):
             self.unit.status = self._problem_status(problem)
             return
 
-        problem = self._check_storage_encryption()
+        problem = self._check_storage_encryption(initialized)
         if problem:
             self.unit.status = self._problem_status(problem)
             return
@@ -1157,6 +1160,20 @@ class MicroCloudCharm(ops.CharmBase):
                     return f"Waiting for {system.name} to answer on {target}"
         return None
 
+    def _storage_encryption_notes(self) -> list[str]:
+        """Return what the active status says about this unit's disk encryption."""
+        mode, problem = encryption.resolve_mode(self.config)
+        if problem:
+            return []
+
+        notes = []
+        if mode == encryption.MODE_MICROCEPH and self._storage_local_path():
+            notes.append("local storage not encrypted")
+        enrolled = self._stored.storage_encryption_mode
+        if enrolled and enrolled != mode:
+            notes.append("storage encryption change applies to new units only")
+        return notes
+
     def _ensure_ceph_encryption(self, channels: dict[str, str]) -> str | None:
         """Let MicroCeph encrypt disks, before any is added, when it is asked to.
 
@@ -1174,14 +1191,20 @@ class MicroCloudCharm(ops.CharmBase):
             return f"Snap connect: {exc}"
         return None
 
-    def _check_storage_encryption(self) -> str | None:
+    def _check_storage_encryption(self, initialized: bool) -> str | None:
         """Return the problem with the encryption options, or None.
 
-        Logs once while the deprecated "storage-encrypt" is in use.
+        Logs once while the deprecated "storage-encrypt" is in use. Records
+        the mode once the unit has joined: its disks were enrolled with it,
+        and a later change only applies to new units. A unit that joined
+        before the option existed records what "storage-encrypt" maps to.
         """
-        _, problem = encryption.resolve_mode(self.config)
+        mode, problem = encryption.resolve_mode(self.config)
         if problem:
             return problem
+
+        if initialized and not self._stored.storage_encryption_mode:
+            self._stored.storage_encryption_mode = mode
 
         deprecated = encryption.uses_deprecated_option(self.config)
         if deprecated and not self._stored.storage_encrypt_warned:
@@ -1333,6 +1356,9 @@ class MicroCloudCharm(ops.CharmBase):
             message += "; observability active"
 
         for note in self._dpu_notes:
+            message += f"; {note}"
+
+        for note in self._storage_encryption_notes():
             message += f"; {note}"
 
         # The leader alone reports control-plane coverage, so it shows once.
