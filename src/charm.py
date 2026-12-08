@@ -775,6 +775,10 @@ class MicroCloudCharm(ops.CharmBase):
         except snap.SnapError as exc:
             return f"Snap install: {exc}", None
 
+        problem = self._ensure_ceph_encryption(channels)
+        if problem:
+            return problem, None
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None, None
@@ -1071,6 +1075,10 @@ class MicroCloudCharm(ops.CharmBase):
             except snap.SnapError as exc:
                 return f"Snap install: {exc}"
 
+            problem = self._ensure_ceph_encryption(channels)
+            if problem:
+                return problem
+
         if not microcloud.waitready(timeout=60):
             self._hold_status(ops.WaitingStatus("Waiting for microcloud daemon"))
             return None
@@ -1147,6 +1155,23 @@ class MicroCloudCharm(ops.CharmBase):
                 source = own.get(cidr)
                 if source and not loopback.reachable(source, target):
                     return f"Waiting for {system.name} to answer on {target}"
+        return None
+
+    def _ensure_ceph_encryption(self, channels: dict[str, str]) -> str | None:
+        """Let MicroCeph encrypt disks, before any is added, when it is asked to.
+
+        "microceph disk add --encrypt" needs the dm-crypt interface, which the
+        snap does not connect on its own. Only called before the unit joins,
+        since the daemon restarts to pick the interface up.
+        """
+        if not channels.get("microceph") or not encryption.encrypts_ceph(self.config):
+            return None
+        try:
+            if not snap.plug_connected("microceph:dm-crypt"):
+                snap.connect("microceph:dm-crypt")
+                snap.restart("microceph.daemon")
+        except snap.SnapError as exc:
+            return f"Snap connect: {exc}"
         return None
 
     def _check_storage_encryption(self) -> str | None:

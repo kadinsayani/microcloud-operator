@@ -156,6 +156,27 @@ def install_file(name: str, channel: str, path: Path) -> None:
     _run(["snap", "install", "--dangerous", str(path)])
 
 
+def plug_connected(plug: str) -> bool:
+    """Return whether ``plug`` ("<snap>:<plug>") is connected."""
+    name = plug.split(":", 1)[0]
+    # Columns: Interface, Plug, Slot, Notes. An unconnected plug's slot is "-".
+    for line in _run(["snap", "connections", name]).splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 3 and fields[1] == plug:
+            return fields[2] != "-"
+    return False
+
+
+def connect(plug: str) -> None:
+    """Connect ``plug`` ("<snap>:<plug>") to its default slot."""
+    _run(["snap", "connect", plug])
+
+
+def restart(service: str) -> None:
+    """Restart the snap service ``service`` ("<snap>.<app>")."""
+    _run(["snap", "restart", service])
+
+
 def hold(name: str) -> None:
     """Hold refreshes for the named snap. Best-effort; logs on failure."""
     try:

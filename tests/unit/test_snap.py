@@ -161,3 +161,24 @@ def test_ensure_snaps_installs_a_file_where_one_is_attached():
     install_file.assert_called_once_with("lxd", "6/stable", Path("/resources/lxd.snap"))
     install.assert_called_once_with("microcloud", "3/stable")
     assert [call.args[0] for call in hold.call_args_list] == ["lxd", "microcloud"]
+
+
+_CONNECTIONS = (
+    "Interface  Plug                Slot        Notes\n"
+    "block-devices  microceph:block-devices  :block-devices  -\n"
+    "{dm_crypt}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("line", "connected"),
+    [
+        ("dm-crypt  microceph:dm-crypt  :dm-crypt  manual", True),
+        ("dm-crypt  microceph:dm-crypt  -  -", False),
+        ("", False),
+    ],
+)
+def test_plug_connected(line, connected):
+    with patch("snap._run", return_value=_CONNECTIONS.format(dm_crypt=line)) as run:
+        assert snap.plug_connected("microceph:dm-crypt") is connected
+    run.assert_called_once_with(["snap", "connections", "microceph"])
