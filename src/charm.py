@@ -91,6 +91,7 @@ import microcloud
 import session
 import snap
 import storage_health
+import vault
 from cluster import (
     MODE_MEMBER,
     MODE_ORCHESTRATOR,
@@ -161,6 +162,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._coordinator = ClusterCoordinator(self)
         self._relations = ClusterRelation(self)
         self._dpus = DPURelation(self)
+        self._vault = vault.VaultKv(self)
         self._control_plane = ControlPlane()
         self._failure_domains = FailureDomains()
         self._network = UnitNetwork(self.model, self.config)
@@ -182,6 +184,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._status_held = False
         # Problems with this unit's DPUs, reported in its status.
         self._dpu_notes: list[str] = []
+        self._vault_notes: list[str] = []
 
         self._cos_agent = COSAgentProvider(
             self,
@@ -225,6 +228,15 @@ class MicroCloudCharm(ops.CharmBase):
             dpu_events.relation_broken,
         ):
             self.framework.observe(event, self._on_cluster_relation_changed)
+        vault_events = self.on[vault.RELATION]
+        for event in (
+            vault_events.relation_joined,
+            vault_events.relation_changed,
+            vault_events.relation_broken,
+        ):
+            self.framework.observe(event, self._on_cluster_relation_changed)
+        # Vault issues a new secret ID by changing the credentials secret.
+        self.framework.observe(self.on.secret_changed, self._on_cluster_relation_changed)
         self.framework.observe(self.on.secret_expired, self._on_secret_expired)
         self.framework.observe(self.on.stop, self._on_stop)
         self.framework.observe(self.on.remove, self._on_remove)
@@ -389,6 +401,11 @@ class MicroCloudCharm(ops.CharmBase):
             return
 
         addresses = self._network.service_addresses()
+
+        problem = self._reconcile_vault()
+        if problem:
+            self.unit.status = self._problem_status(problem)
+            return
 
         storage_ceph_paths, problem = self._storage_ceph_paths()
         if problem:
@@ -982,6 +999,40 @@ class MicroCloudCharm(ops.CharmBase):
         if not self._status_held:
             self._set_status(initialized=microcloud.is_initialized())
 
+    def _reconcile_vault(self) -> str | None:
+        """Ask Vault for this unit's credentials, and keep them for the unlock service.
+
+        Returns a problem to block on, or None. Waiting for Vault does not
+        block: nothing needs it until a disk is enrolled.
+        """
+        self._vault_notes = []
+        if self._vault.relation() is None:
+            return None
+
+        egress_subnets = self._vault_egress_subnets()
+        if not egress_subnets:
+            self._vault_notes.append("no egress subnet for vault-kv")
+            return None
+        self._vault.request(egress_subnets)
+
+        credentials = self._vault.credentials()
+        if credentials is None:
+            self._vault_notes.append("waiting for Vault credentials")
+            return None
+        try:
+            if vault.write_config(credentials, self.unit.name):
+                logger.info("Wrote the Vault settings for the storage unlock service")
+        except vault.VaultConfigError as exc:
+            return str(exc)
+        return None
+
+    def _vault_egress_subnets(self) -> list[str]:
+        """Return the subnets this unit's requests to Vault come from."""
+        network = self._network.binding_network(vault.RELATION)
+        if network is None:
+            return []
+        return [str(subnet) for subnet in network.egress_subnets]
+
     def _reconcile_dpus(self) -> str | None:
         """Pair the DPUs in this unit's host, once its LXD is a cluster member."""
         if self._dpus.relation() is None and not self._dpus.pending_cleanup():
@@ -1356,6 +1407,9 @@ class MicroCloudCharm(ops.CharmBase):
             message += "; observability active"
 
         for note in self._dpu_notes:
+            message += f"; {note}"
+
+        for note in self._vault_notes:
             message += f"; {note}"
 
         for note in self._storage_encryption_notes():

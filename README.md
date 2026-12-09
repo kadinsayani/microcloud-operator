@@ -90,6 +90,7 @@ Member applications:
 * **Relation removal.** Removing the relation leaves the cluster as it is. Member units report `Cluster ready; orchestrator relation removed`, and the orchestrator's `status` action marks them `(detached)`. Re-adding the relation opens no new session.
 * **Scale-down.** As for orchestrator units, `juju remove-unit` leaves the MicroCloud member behind. While the relation exists, the orchestrator leader blocks until you remove it with `microcloud remove <name>`. A unit of a detached application stays known, so its stale member is not flagged; remove it the same way.
 * **Observability.** Relate each application to its own `cos-agent`.
+* **Vault.** Relate each application to `vault-kv` itself. Each gets its own KV mount.
 * **Evacuation.** LXD only moves instances to members of the same architecture. Evacuating the only member of an architecture fails with `No suitable cluster member could be found`.
 
 Assign the `control-plane` role (below) to orchestrator units before relating member applications. Member units then join as spares and the cluster database stays on the orchestrator's hardware.
@@ -151,3 +152,15 @@ DPU problems never block the unit. It adds them to its status instead, for examp
 * `cannot pair DPU <name>` or `cannot pair DPUs; see juju debug-log`: the LXD call failed.
 
 The `lxd_dpu` interface has no application data. Each unit publishes `member` (its LXD member name), `cluster-address` (the host's selected cluster address, which LXD advertises in join tokens and the only source the DPU agents accept) and `tokens` (the secret ID per DPU unit waiting to join). Each DPU unit publishes `name`, `host`, `address` and, once joined, `joined`. The `microcloud-dpu` README describes both sides.
+
+## Vault
+
+Relate the charm to the [`vault`](https://charmhub.io/vault) charm on `vault-kv` to keep storage encryption keys in Vault:
+
+```sh
+juju integrate microcloud:vault-kv vault:vault-kv
+```
+
+Each unit asks Vault for an AppRole on the application's KV version 2 mount, `charm-<app>-storage`, bound to the egress subnets of its `vault-kv` binding. Bind `vault-kv` to a space from which the unit reaches Vault, and behind NAT set the model's `egress-subnets` to the address Vault sees. Each application relates on its own, including member applications.
+
+Each unit writes the role ID, secret ID, Vault's URL and mount to `/var/lib/microcloud/storage-unlock/config.json`, and Vault's CA to `vault-ca.pem` beside it. Both files are readable by root only. They stay when the relation is removed. Until Vault has sent the credentials, the unit adds `waiting for Vault credentials` to its status.
