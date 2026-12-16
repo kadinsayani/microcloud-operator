@@ -6,27 +6,23 @@
 The charm creates the "local" zpool itself, with the key on stdin, and
 MicroCloud passes the pool's name to LXD, which adopts it. Like the Ceph
 disks, the device and Vault are the source of truth: a pass that finds the
-pool on the device, with its key in this unit's part of the mount, keeps it.
-A pool whose key is not in the mount is foreign, and is only destroyed with
-"storage-wipe".
+pool on the device, with a key the escrow (escrow.py) gets back, keeps it.
+Any other pool is foreign, and is only destroyed with "storage-wipe".
 
-The key is stored in Vault before the pool is created, so a failed hook can
-leave an unused key in Vault but never a pool that no stored key opens.
+The escrow keeps the key before the pool is created: KV stores it first, and
+Transit's wrapped key is a property set by "zpool create" itself. A failed
+hook can leave an unused key but never a pool that no kept key opens.
 """
 
 from dataclasses import dataclass
 
 import devices
+import escrow as escrows
 import vault_client
 import zfs
 
 # The LXD API extension that adopts an encrypted pool and waits for its key.
 EXTENSION = "storage_zfs_encryption"
-
-
-def key_path(unit: str) -> str:
-    """Return where the key of the unit's local pool lives in the mount."""
-    return f"{unit}/zfs/{zfs.POOL}"
 
 
 @dataclass(frozen=True)
@@ -40,9 +36,7 @@ class Plan:
 
 def check(
     device: str,
-    client: vault_client.VaultClient,
-    mount: str,
-    unit: str,
+    escrow: escrows.KVEscrow | escrows.TransitEscrow,
     *,
     wipe: bool,
 ) -> tuple[Plan | None, str | None]:
@@ -62,13 +56,13 @@ def check(
                 f"Cannot encrypt {device}: zpool {zfs.POOL} already exists on another device",
             )
         if exists:
-            keyed = zfs.is_encrypted() and client.kv_read(mount, key_path(unit)) is not None
+            keyed = zfs.is_encrypted() and escrow.local_keyed()
             if keyed:
                 return Plan(device, keep=True, destroy=False), None
             if not wipe:
                 return None, (
                     f"Cannot encrypt {device}: zpool {zfs.POOL} is not managed by this "
-                    "Vault mount; set storage-wipe=true to destroy it"
+                    "unit's Vault keys; set storage-wipe=true to destroy it"
                 )
             return Plan(device, keep=False, destroy=True), None
 
@@ -89,9 +83,7 @@ def check(
 
 def enroll(
     plan: Plan,
-    client: vault_client.VaultClient,
-    mount: str,
-    unit: str,
+    escrow: escrows.KVEscrow | escrows.TransitEscrow,
     *,
     wipe: bool,
 ) -> str | None:
@@ -99,14 +91,14 @@ def enroll(
     try:
         if plan.keep:
             if zfs.key_unavailable():
-                zfs.load_key(client.read_key(mount, key_path(unit), zfs.KEY_SIZE))
+                zfs.load_key(escrow.local_key())
             return None
         if plan.destroy:
             zfs.destroy()
         if wipe:
             devices.zero_head_and_tail(plan.device)
-        key = client.get_or_create_key(mount, key_path(unit), zfs.KEY_SIZE)
-        zfs.create(plan.device, key)
+        key, wrapped = escrow.new_local_key()
+        zfs.create(plan.device, key, wrapped)
         del key
     except vault_client.VaultError as exc:
         return f"Cannot reach Vault: {exc}"

@@ -463,7 +463,14 @@ class TestEncryptedStorage:
     PATHS = ["/dev/sdc", "/dev/sdd"]
 
     def _stub(
-        self, config=None, *, related=True, credentials=True, enrolled="", local_problem=None
+        self,
+        config=None,
+        *,
+        related=True,
+        credentials=True,
+        enrolled="",
+        local_problem=None,
+        transit=None,
     ):
         import vault
         from charm import MicroCloudCharm
@@ -487,6 +494,13 @@ class TestEncryptedStorage:
             if credentials
             else None
         )
+        stub._vault.relation_name = "vault-kv"
+        # transit: None for no relation, else the credentials it has sent (or False).
+        stub._vault_transit = MagicMock(relation_name="vault-transit")
+        stub._vault_transit.relation.return_value = None if transit is None else MagicMock()
+        stub._vault_transit.credentials.return_value = transit or None
+        stub._escrow.side_effect = lambda: MicroCloudCharm._escrow(stub)
+        stub._vault_related.side_effect = lambda: MicroCloudCharm._vault_related(stub)
         stub._opened_ceph_paths.side_effect = lambda paths: MicroCloudCharm._opened_ceph_paths(
             stub, paths
         )
@@ -555,7 +569,8 @@ class TestEncryptedStorage:
         assert problem is None
         assert (local, paths) == ("", ["/dev/mapper/crypt-u1", "/dev/mapper/crypt-u2"])
         assert enrolled.call_args.args[0] == ["/dev/disk/by-id/sdc", "/dev/disk/by-id/sdd"]
-        assert enrolled.call_args.args[2:] == ("mount", "microcloud-0")
+        keys = enrolled.call_args.args[1]
+        assert (keys._mount, keys._unit) == ("mount", "microcloud-0")
         assert enrolled.call_args.kwargs["wipe"] is True
         checked.assert_not_called()
         unlock.install.assert_called_once_with()
@@ -570,7 +585,7 @@ class TestEncryptedStorage:
         assert paths == ["/dev/mapper/crypt-u1", "/dev/mapper/crypt-u2"]
         assert calls == ["check", "ceph", "zfs"]
         assert checked.call_args.args[0] == "/dev/disk/by-id/sdb"
-        assert checked.call_args.args[2:] == ("mount", "microcloud-0")
+        assert checked.call_args.args[1]._unit == "microcloud-0"
         unlock.write_manifest.assert_called_once_with(["u1", "u2"], local=True)
 
     def test_local_storage_alone_is_encrypted_without_microceph(self):
@@ -609,14 +624,39 @@ class TestEncryptedStorage:
 
     def test_the_relation_is_required(self):
         (_, _, problem), *_ = self._run(self._stub(related=False))
-        assert problem == "storage-encryption=vault requires the vault-kv relation"
+        assert (
+            problem == "storage-encryption=vault requires the vault-transit or vault-kv relation"
+        )
 
     def test_waits_for_credentials(self):
         from problems import Transient
 
         (_, _, problem), enrolled, *_ = self._run(self._stub(credentials=False))
-        assert problem == "Waiting for Vault credentials"
+        assert problem == "Waiting for vault-kv credentials"
         assert isinstance(problem, Transient)
+        enrolled.assert_not_called()
+
+    def test_new_keys_go_to_transit_once_it_is_related(self):
+        import escrow
+        import vault
+
+        transit = vault.Credentials(
+            "https://vault:8200", "ca", "transit", "r", "s", "microcloud-0"
+        )
+        (_, _, problem), enrolled, *_ = self._run(self._stub(transit=transit))
+        assert problem is None
+        assert isinstance(enrolled.call_args.args[1], escrow.TransitEscrow)
+
+    def test_only_kv_keeps_new_keys_in_kv(self):
+        import escrow
+
+        (_, _, problem), enrolled, *_ = self._run(self._stub())
+        assert problem is None
+        assert isinstance(enrolled.call_args.args[1], escrow.KVEscrow)
+
+    def test_waits_for_transit_credentials_rather_than_use_kv(self):
+        (_, _, problem), enrolled, *_ = self._run(self._stub(transit=False))
+        assert problem == "Waiting for vault-transit credentials"
         enrolled.assert_not_called()
 
     def test_an_unreachable_vault_is_transient(self):

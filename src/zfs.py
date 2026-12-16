@@ -20,6 +20,9 @@ import sysconfig
 from pathlib import Path
 
 POOL = "local"
+# User properties that hold the pool's key wrapped by the unit's Transit key.
+WRAPPED_KEY = "com.canonical.microcloud:wrapped-key"
+WRAPPED_KEY_NEXT = "com.canonical.microcloud:wrapped-key-next"
 KEY_SIZE = 32
 
 SNAP_DIR = Path("/snap/lxd/current")
@@ -140,9 +143,14 @@ def on_device(device: str) -> bool:
     return len(vdevs) == 1 and _covers(vdevs[0], device)
 
 
-def create(device: str, key: bytes) -> None:
-    """Create the pool on ``device``, encrypted with ``key``, as LXD would create it."""
+def create(device: str, key: bytes, wrapped: str | None = None) -> None:
+    """Create the pool on ``device``, encrypted with ``key``, as LXD would create it.
+
+    ``wrapped``, the key wrapped by the unit's Transit key, is set as a user
+    property in the same command, so the pool never exists without it.
+    """
     _check_key(key)
+    properties = ["-O", f"{WRAPPED_KEY}={wrapped}"] if wrapped else []
     _run(
         "zpool",
         "create",
@@ -156,11 +164,26 @@ def create(device: str, key: bytes) -> None:
         "keyformat=raw",
         "-O",
         "keylocation=prompt",
+        *properties,
         POOL,
         device,
         key=key,
     )
     _run("zpool", "set", "autotrim=on", POOL)
+
+
+def user_property(name: str) -> str | None:
+    """Return the pool's user property ``name``, or None if it is not set.
+
+    User properties stay readable while the key is unloaded.
+    """
+    value = _get(name)
+    return None if value in ("", "-") else value
+
+
+def set_user_property(name: str, value: str) -> None:
+    """Set the pool's user property ``name``."""
+    _run("zfs", "set", f"{name}={value}", POOL)
 
 
 def destroy() -> None:

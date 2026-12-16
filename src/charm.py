@@ -87,6 +87,7 @@ from charms.loki_k8s.v1.loki_push_api import LokiPushApiConsumer
 import ceph_encryption
 import devices
 import encryption
+import escrow
 import loopback
 import luks
 import lxd_cluster
@@ -1143,6 +1144,26 @@ class MicroCloudCharm(ops.CharmBase):
                 return str(exc)
         return None
 
+    def _escrow(self) -> tuple[escrow.KVEscrow | escrow.TransitEscrow | None, str | None]:
+        """Return the escrow new keys go to, logged in, or the problem.
+
+        Transit once vault-transit is related, even while its credentials
+        are on their way: new disks never go to KV after that. KV otherwise.
+        """
+        transit = self._vault_transit.relation() is not None
+        requirer = self._vault_transit if transit else self._vault
+        credentials = requirer.credentials()
+        if credentials is None:
+            return None, Transient(f"Waiting for {requirer.relation_name} credentials")
+        client = vault_client.VaultClient(credentials.url, credentials.ca_certificate)
+        try:
+            client.login(credentials.role_id, credentials.secret_id)
+        except vault_client.VaultError as exc:
+            return None, Transient(f"Cannot reach Vault: {exc}")
+        if transit:
+            return escrow.TransitEscrow(client, credentials.mount, credentials.key_name), None
+        return escrow.KVEscrow(client, credentials.mount, vault.key_prefix(self.unit.name)), None
+
     def _vault_related(self) -> bool:
         """Return whether either Vault relation exists."""
         return self._vault.relation() is not None or self._vault_transit.relation() is not None
@@ -1404,8 +1425,12 @@ class MicroCloudCharm(ops.CharmBase):
             return local, ceph, None
         if host_release() != encryption.VAULT_RELEASE:
             return "", [], f"storage-encryption=vault requires Ubuntu {encryption.VAULT_RELEASE}"
-        if self._vault.relation() is None:
-            return "", [], "storage-encryption=vault requires the vault-kv relation"
+        if not self._vault_related():
+            return (
+                "",
+                [],
+                "storage-encryption=vault requires the vault-transit or vault-kv relation",
+            )
         if ceph_disks and not shutil.which("cryptsetup"):
             return "", [], "storage-encryption=vault requires cryptsetup"
         if local:
@@ -1413,14 +1438,9 @@ class MicroCloudCharm(ops.CharmBase):
             if problem:
                 return "", [], problem
 
-        credentials = self._vault.credentials()
-        if credentials is None:
-            return "", [], Transient("Waiting for Vault credentials")
-        client = vault_client.VaultClient(credentials.url, credentials.ca_certificate)
-        try:
-            client.login(credentials.role_id, credentials.secret_id)
-        except vault_client.VaultError as exc:
-            return "", [], Transient(f"Cannot reach Vault: {exc}")
+        key_escrow, problem = self._escrow()
+        if problem:
+            return "", [], problem
 
         try:
             storage_unlock.install()
@@ -1430,16 +1450,13 @@ class MicroCloudCharm(ops.CharmBase):
         except OSError as exc:
             logger.warning("Cannot lock memory before handling keys: %s", exc)
 
-        prefix = vault.key_prefix(self.unit.name)
         wipe = bool(self.config.get("storage-wipe", True))
 
         # Checked before the Ceph disks are enrolled: nothing is erased until
         # every device has passed.
         plan = None
         if local:
-            plan, problem = zfs_encryption.check(
-                devices.stable_path(local), client, credentials.mount, prefix, wipe=wipe
-            )
+            plan, problem = zfs_encryption.check(devices.stable_path(local), key_escrow, wipe=wipe)
             if problem:
                 return "", [], problem
 
@@ -1450,9 +1467,7 @@ class MicroCloudCharm(ops.CharmBase):
         if ceph_disks:
             uuids, problem = ceph_encryption.enroll(
                 [devices.stable_path(path) for path in ceph_disks],
-                client,
-                credentials.mount,
-                prefix,
+                key_escrow,
                 wipe=wipe,
                 formatting=formatting,
             )
@@ -1461,7 +1476,7 @@ class MicroCloudCharm(ops.CharmBase):
         if plan is not None:
             if not plan.keep:
                 formatting(plan.device)
-            problem = zfs_encryption.enroll(plan, client, credentials.mount, prefix, wipe=wipe)
+            problem = zfs_encryption.enroll(plan, key_escrow, wipe=wipe)
             if problem:
                 return "", [], problem
 

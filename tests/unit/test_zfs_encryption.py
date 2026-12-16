@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 import devices
+import escrow
 import vault_client
 import zfs
 import zfs_encryption
@@ -56,7 +57,7 @@ class Host:
             return True
         return False
 
-    def create(self, device, key):
+    def create(self, device, key, wrapped=None):
         self.log.append("create")
         self.pool = (device, key)
 
@@ -103,10 +104,11 @@ def vault():
 
 
 def _enroll(vault, wipe=True):
-    plan, problem = zfs_encryption.check(DEVICE, vault, MOUNT, UNIT, wipe=wipe)
+    keys = escrow.KVEscrow(vault, MOUNT, UNIT)
+    plan, problem = zfs_encryption.check(DEVICE, keys, wipe=wipe)
     if problem:
         return problem
-    return zfs_encryption.enroll(plan, vault, MOUNT, UNIT, wipe=wipe)
+    return zfs_encryption.enroll(plan, keys, wipe=wipe)
 
 
 def test_a_fresh_device_is_keyed_in_vault_before_the_pool_is_created(host, vault):
@@ -133,7 +135,7 @@ def test_a_locked_own_pool_has_its_key_loaded_not_recreated(host, vault):
 def test_a_foreign_pool_blocks_without_wipe(host, vault):
     host.pool = (DEVICE, None)
     assert _enroll(vault, wipe=False) == (
-        f"Cannot encrypt {DEVICE}: zpool local is not managed by this Vault mount; "
+        f"Cannot encrypt {DEVICE}: zpool local is not managed by this unit's Vault keys; "
         "set storage-wipe=true to destroy it"
     )
     assert host.log == []

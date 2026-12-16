@@ -72,15 +72,35 @@ class FakeClient:
     def get_or_create_key(self, *args):
         self.created = True
 
+    def transit_decrypt(self, mount, key_name, wrapped, size):
+        assert (mount, key_name) == ("charm-microcloud-transit", "microcloud-0")
+        assert wrapped.startswith("vault:v1:")
+        return bytes.fromhex(wrapped[len("vault:v1:") :])
+
+    def wrap_new_key(self, *args):
+        self.created = True
+
 
 class _Opened(set):
-    """The LUKS volumes open on the fake host, and the mocked open_device."""
+    """The LUKS volumes open on the fake host, and the mocked open_device.
+
+    ``tokens`` maps a device to the wrapped key in its microcloud-vault token.
+    """
+
+    tokens: dict[str, str]
 
 
 @pytest.fixture
 def opened():
     state = _Opened()
+    state.tokens = {}
     with (
+        patch(
+            "unlock_service.luks.read_token",
+            side_effect=lambda device: (
+                (0, state.tokens[device]) if device in state.tokens else None
+            ),
+        ),
         patch("unlock_service.luks.is_open", side_effect=lambda uuid: uuid in state),
         patch(
             "unlock_service.luks.open_device",
@@ -290,6 +310,7 @@ class _Pool:
         self.exists = exists
         self.loaded = loaded
         self.keys = []
+        self.properties: dict[str, str] = {}
 
 
 @pytest.fixture
@@ -305,6 +326,7 @@ def pool(config_dir):
         patch("unlock_service.zfs.pool_exists", side_effect=lambda: state.exists),
         patch("unlock_service.zfs.key_unavailable", side_effect=lambda: not state.loaded),
         patch("unlock_service.zfs.load_key", side_effect=load_key),
+        patch("unlock_service.zfs.user_property", side_effect=state.properties.get),
     ):
         yield state
 
@@ -376,6 +398,56 @@ def test_a_sectioned_config_opens_disks_with_the_kv_settings(config_dir, opened)
 
 def test_no_settings_for_enrolled_disks_is_a_failure(config_dir, opened):
     (config_dir / "config.json").write_text(json.dumps({"unit": "microcloud-0"}))
-    assert unlock_service.unlock_once(FakeClient()) == [
-        "no Vault settings for the enrolled storage"
+    assert (
+        unlock_service.unlock_once(FakeClient())
+        == ["no vault-kv settings for the enrolled storage"] * 2
+    )
+
+
+def _with_transit(config_dir):
+    config = {
+        "unit": "microcloud-0",
+        "kv": {
+            "vault_url": "https://vault:8200",
+            "mount": "charm-microcloud-storage",
+            "role_id": "role",
+            "secret_id": "secret",
+            "ca_file": "vault-ca.pem",
+        },
+        "transit": {
+            "vault_url": "https://vault:8200",
+            "mount": "charm-microcloud-transit",
+            "key_name": "microcloud-0",
+            "role_id": "role",
+            "secret_id": "secret",
+            "ca_file": "vault-transit-ca.pem",
+        },
+    }
+    (config_dir / "config.json").write_text(json.dumps(config))
+    (config_dir / "vault-transit-ca.pem").write_text("ca")
+
+
+def test_a_disk_with_a_token_is_unwrapped_and_one_without_reads_kv(config_dir, opened):
+    """Part way through the move, each disk opens from where its key is."""
+    _with_transit(config_dir)
+    other = b"\x07" * 128
+    opened.tokens[f"/dev/disk/by-uuid/{A}"] = "vault:v1:" + other.hex()
+    assert unlock_service.unlock_once(FakeClient(keys={B: KEY})) == []
+    keys = {c.args[1]: c.args[2] for c in opened.open_device.call_args_list}
+    assert keys == {A: other, B: KEY}
+
+
+def test_the_pool_key_is_unwrapped_from_its_property(config_dir, pool, opened):
+    _with_transit(config_dir)
+    wrapped_key = b"\x09" * 32
+    pool.properties["com.canonical.microcloud:wrapped-key"] = "vault:v1:" + wrapped_key.hex()
+    assert unlock_service.unlock_once(FakeClient(keys={})) == []
+    assert pool.keys == [wrapped_key]
+
+
+def test_a_token_without_transit_settings_is_a_failure(config_dir, opened):
+    opened.tokens[f"/dev/disk/by-uuid/{A}"] = "vault:v1:" + KEY.hex()
+    assert unlock_service.unlock_once(FakeClient(keys={B: KEY})) == [
+        "no vault-transit settings for the enrolled storage"
     ]
+    assert opened == {B}

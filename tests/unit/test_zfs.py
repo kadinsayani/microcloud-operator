@@ -182,3 +182,18 @@ def test_uses_the_standard_library_only():
         if isinstance(node, ast.ImportFrom) and node.module
     }
     assert modules <= sys.stdlib_module_names
+
+
+def test_create_sets_the_wrapped_key_in_the_same_command(snap):
+    with patch("zfs.subprocess.run", return_value=_done()) as run:
+        zfs.create(DEVICE, KEY, "vault:v1:abc")
+    command = run.call_args_list[0].args[0]
+    assert "com.canonical.microcloud:wrapped-key=vault:v1:abc" in command
+    assert command[-2:] == ["local", DEVICE]
+
+
+def test_an_unset_user_property_is_none(snap):
+    with patch("zfs.subprocess.run", return_value=_done(b"-\n")):
+        assert zfs.user_property(zfs.WRAPPED_KEY) is None
+    with patch("zfs.subprocess.run", return_value=_done(b"vault:v1:abc\n")):
+        assert zfs.user_property(zfs.WRAPPED_KEY) == "vault:v1:abc"

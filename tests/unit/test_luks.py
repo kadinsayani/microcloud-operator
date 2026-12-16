@@ -100,3 +100,45 @@ def test_module_uses_the_standard_library_only():
         if isinstance(node, ast.ImportFrom) and node.module
     }
     assert modules <= sys.stdlib_module_names
+
+
+def _dump(tokens):
+    import json
+
+    return _done(json.dumps({"keyslots": {}, "tokens": tokens}).encode())
+
+
+def test_read_token_finds_the_microcloud_token_among_others():
+    tokens = {
+        "0": {"type": "systemd-tpm2", "keyslots": ["0"]},
+        "3": {"type": "microcloud-vault", "keyslots": [], "wrapped_key": "vault:v2:abc"},
+    }
+    with patch("luks.subprocess.run", return_value=_dump(tokens)) as run:
+        assert luks.read_token("/dev/sdb") == (3, "vault:v2:abc")
+    assert run.call_args.args[0] == ["cryptsetup", "luksDump", "--dump-json-metadata", "/dev/sdb"]
+
+
+def test_read_token_without_one():
+    with patch("luks.subprocess.run", return_value=_dump({})):
+        assert luks.read_token("/dev/sdb") is None
+
+
+def test_write_token_imports_a_new_token_on_stdin():
+    import json
+
+    with patch("luks.subprocess.run", side_effect=[_dump({}), _done()]) as run:
+        luks.write_token("/dev/sdb", "vault:v1:abc")
+    command = run.call_args.args[0]
+    assert command == ["cryptsetup", "token", "import", "--json-file", "-", "/dev/sdb"]
+    assert json.loads(run.call_args.kwargs["input"]) == {
+        "type": "microcloud-vault",
+        "keyslots": [],
+        "wrapped_key": "vault:v1:abc",
+    }
+
+
+def test_write_token_replaces_the_earlier_one():
+    old = {"1": {"type": "microcloud-vault", "keyslots": [], "wrapped_key": "vault:v1:abc"}}
+    with patch("luks.subprocess.run", side_effect=[_dump(old), _done()]) as run:
+        luks.write_token("/dev/sdb", "vault:v2:def")
+    assert run.call_args.args[0][-4:] == ["--token-id", "1", "--token-replace", "/dev/sdb"]

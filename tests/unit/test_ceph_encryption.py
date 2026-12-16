@@ -9,6 +9,7 @@ import pytest
 
 import ceph_encryption
 import devices
+import escrow
 import luks
 import vault_client
 
@@ -99,7 +100,10 @@ def vault():
 
 def _enroll(vault, paths=(SDB, SDC), wipe=True, formatting=None):
     return ceph_encryption.enroll(
-        list(paths), vault, MOUNT, UNIT, wipe=wipe, formatting=formatting or (lambda p: None)
+        list(paths),
+        escrow.KVEscrow(vault, MOUNT, UNIT),
+        wipe=wipe,
+        formatting=formatting or (lambda p: None),
     )
 
 
@@ -146,7 +150,7 @@ def test_a_foreign_header_blocks_without_wipe(host, vault):
     uuids, problem = _enroll(vault, wipe=False)
     assert uuids == []
     assert problem == (
-        f"Cannot encrypt {SDC}: LUKS header not managed by this Vault mount; "
+        f"Cannot encrypt {SDC}: LUKS header not managed by this unit's Vault keys; "
         "set storage-wipe=true to erase it"
     )
     assert host.log == [] and vault.keys == {}

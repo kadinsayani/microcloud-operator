@@ -1,0 +1,189 @@
+# Copyright 2026 Canonical Ltd.
+# See LICENSE file for licensing details.
+
+"""Where a unit's disk keys are kept: wrapped by its Transit key, or in Vault KV.
+
+Enrollment talks to an escrow, never to Vault directly. Both escrows answer
+the same questions: does this header or pool have a key the unit can get
+back, what is that key, and give a new key for a new header or pool.
+
+- ``TransitEscrow`` wraps each key with the unit's Transit key and keeps the
+  wrapped key on the disk: a LUKS2 token of type "microcloud-vault", or the
+  pool's "com.canonical.microcloud:wrapped-key" property. Vault stores
+  nothing per disk.
+- ``KVEscrow`` stores each key in the unit's part of the KV mount, as the
+  interim before Transit.
+
+A new LUKS key's wrapped form waits in a root-only file under PENDING_DIR
+from before ``luksFormat`` until the token is written, so a hook that stops
+in between leaves a header whose key the next pass gets back. The pool
+needs no such file: ``zpool create`` sets its property in the same command.
+"""
+
+import os
+import tempfile
+from pathlib import Path
+
+import luks
+import vault_client
+import zfs
+
+PENDING_DIR = Path("/var/lib/microcloud/storage-unlock/pending")
+
+# Transit answers 400 when a wrapped key was not made by this unit's key.
+_NOT_OURS = 400
+
+
+def luks_path(unit: str, uuid: str) -> str:
+    """Return where the KV key of the LUKS volume ``uuid`` lives in the mount."""
+    return f"{unit}/luks/{uuid}"
+
+
+def local_path(unit: str) -> str:
+    """Return where the KV key of the unit's local pool lives in the mount."""
+    return f"{unit}/zfs/{zfs.POOL}"
+
+
+class KVEscrow:
+    """Keys stored in the unit's part of a Vault KV version 2 mount."""
+
+    name = "kv"
+
+    def __init__(self, client: vault_client.VaultClient, mount: str, unit: str):
+        self._client = client
+        self._mount = mount
+        self._unit = unit
+
+    def luks_keyed(self, device: str, uuid: str) -> bool:
+        """Return whether the mount has a key for the header ``uuid``."""
+        return self._client.kv_read(self._mount, luks_path(self._unit, uuid)) is not None
+
+    def luks_key(self, device: str, uuid: str) -> bytes:
+        """Return the key of the header ``uuid``."""
+        return self._client.read_key(self._mount, luks_path(self._unit, uuid), luks.KEY_SIZE)
+
+    def new_luks_key(self, device: str, uuid: str) -> bytes:
+        """Return a new key for a header ``uuid`` about to be written, stored first."""
+        return self._client.get_or_create_key(
+            self._mount, luks_path(self._unit, uuid), luks.KEY_SIZE
+        )
+
+    def committed(self, device: str, uuid: str) -> None:
+        """Finish a header written with ``new_luks_key``. The key is already stored."""
+
+    def local_keyed(self) -> bool:
+        """Return whether the mount has a key for the encrypted pool."""
+        return self._client.kv_read(self._mount, local_path(self._unit)) is not None
+
+    def local_key(self) -> bytes:
+        """Return the pool's key."""
+        return self._client.read_key(self._mount, local_path(self._unit), zfs.KEY_SIZE)
+
+    def new_local_key(self) -> tuple[bytes, str | None]:
+        """Return a new pool key, stored first, and no wrapped form."""
+        key = self._client.get_or_create_key(self._mount, local_path(self._unit), zfs.KEY_SIZE)
+        return key, None
+
+
+class TransitEscrow:
+    """Keys wrapped by the unit's Transit key, the wrapped key kept on the disk."""
+
+    name = "transit"
+
+    def __init__(
+        self,
+        client: vault_client.VaultClient,
+        mount: str,
+        key_name: str,
+        pending_dir: Path = PENDING_DIR,
+    ):
+        self._client = client
+        self._mount = mount
+        self._key_name = key_name
+        self._pending_dir = pending_dir
+
+    def _unwrap(self, wrapped: str, size: int) -> bytes:
+        return self._client.transit_decrypt(self._mount, self._key_name, wrapped, size)
+
+    def _ours(self, wrapped: str, size: int) -> bool:
+        """Return whether this unit's Transit key unwraps ``wrapped``."""
+        try:
+            key = self._unwrap(wrapped, size)
+        except vault_client.VaultError as exc:
+            if exc.status == _NOT_OURS:
+                return False
+            raise
+        del key
+        return True
+
+    def _pending_file(self, uuid: str) -> Path:
+        return self._pending_dir / uuid
+
+    def _pending(self, uuid: str) -> str | None:
+        try:
+            return self._pending_file(uuid).read_text().strip() or None
+        except OSError:
+            return None
+
+    def _wrapped_luks(self, device: str, uuid: str) -> str | None:
+        token = luks.read_token(device)
+        return token[1] if token else self._pending(uuid)
+
+    def luks_keyed(self, device: str, uuid: str) -> bool:
+        """Return whether the header's token, or its pending key, unwraps with this unit's key."""
+        wrapped = self._wrapped_luks(device, uuid)
+        return wrapped is not None and self._ours(wrapped, luks.KEY_SIZE)
+
+    def luks_key(self, device: str, uuid: str) -> bytes:
+        """Return the key of the header ``uuid``, writing its token first if it is pending."""
+        wrapped = self._wrapped_luks(device, uuid)
+        if wrapped is None:
+            raise vault_client.VaultError(f"No wrapped key for LUKS volume {uuid}", 404)
+        key = self._unwrap(wrapped, luks.KEY_SIZE)
+        if luks.read_token(device) is None:
+            self.committed(device, uuid)
+        return key
+
+    def new_luks_key(self, device: str, uuid: str) -> bytes:
+        """Return a new key for a header ``uuid``, its wrapped form kept until the token exists."""
+        key, wrapped = self._client.wrap_new_key(self._mount, self._key_name, luks.KEY_SIZE)
+        _write_private(self._pending_file(uuid), wrapped)
+        return key
+
+    def committed(self, device: str, uuid: str) -> None:
+        """Write the pending wrapped key of ``uuid`` to the header's token, then drop it."""
+        wrapped = self._pending(uuid)
+        if wrapped is None:
+            return
+        luks.write_token(device, wrapped)
+        self._pending_file(uuid).unlink(missing_ok=True)
+
+    def local_keyed(self) -> bool:
+        """Return whether the pool's wrapped key unwraps with this unit's key."""
+        wrapped = zfs.user_property(zfs.WRAPPED_KEY)
+        return wrapped is not None and self._ours(wrapped, zfs.KEY_SIZE)
+
+    def local_key(self) -> bytes:
+        """Return the pool's key."""
+        wrapped = zfs.user_property(zfs.WRAPPED_KEY)
+        if wrapped is None:
+            raise vault_client.VaultError(f"zpool {zfs.POOL} has no wrapped key", 404)
+        return self._unwrap(wrapped, zfs.KEY_SIZE)
+
+    def new_local_key(self) -> tuple[bytes, str | None]:
+        """Return a new pool key and its wrapped form, once Vault has unwrapped it."""
+        return self._client.wrap_new_key(self._mount, self._key_name, zfs.KEY_SIZE)
+
+
+def _write_private(path: Path, content: str) -> None:
+    """Replace ``path`` with ``content``, readable by root only."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(content)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise

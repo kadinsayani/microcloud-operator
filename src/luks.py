@@ -12,6 +12,7 @@ PBKDF: stretching a 128-byte random key adds nothing.
 """
 
 import ctypes
+import json
 import resource
 import subprocess
 from pathlib import Path
@@ -41,6 +42,10 @@ def mapper_path(uuid: str) -> str:
 def device_path(uuid: str) -> str:
     """Return the udev path of the device that holds the LUKS header ``uuid``."""
     return str(BY_UUID / uuid)
+
+
+# The LUKS2 token that holds a key wrapped by the unit's Transit key.
+TOKEN_TYPE = "microcloud-vault"
 
 
 def _cryptsetup(*args: str, key: bytes | None = None) -> str:
@@ -124,6 +129,28 @@ def open_device(device: str, uuid: str, key: bytes) -> None:
         mapper_name(uuid),
         key=key,
     )
+
+
+def read_token(device: str) -> tuple[int, str] | None:
+    """Return (token ID, wrapped key) of the header's microcloud-vault token, or None."""
+    metadata = json.loads(_cryptsetup("luksDump", "--dump-json-metadata", device) or "{}")
+    for token_id, token in sorted((metadata.get("tokens") or {}).items()):
+        if isinstance(token, dict) and token.get("type") == TOKEN_TYPE:
+            wrapped = token.get("wrapped_key")
+            if isinstance(wrapped, str) and wrapped:
+                return int(token_id), wrapped
+    return None
+
+
+def write_token(device: str, wrapped: str) -> None:
+    """Store ``wrapped`` in the header's microcloud-vault token, replacing any earlier one.
+
+    The token names no keyslot, so keyslot changes never touch it.
+    """
+    token = json.dumps({"type": TOKEN_TYPE, "keyslots": [], "wrapped_key": wrapped}).encode()
+    existing = read_token(device)
+    args = ["--token-id", str(existing[0]), "--token-replace"] if existing else []
+    _cryptsetup("token", "import", "--json-file", "-", *args, device, key=token)
 
 
 def erase(device: str) -> None:
