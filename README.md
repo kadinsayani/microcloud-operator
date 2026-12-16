@@ -194,7 +194,13 @@ juju integrate microcloud:vault-kv vault:vault-kv
 
 Each unit asks Vault for an AppRole on the application's KV version 2 mount, `charm-<app>-storage`, bound to the egress subnets of its `vault-kv` binding. Bind `vault-kv` to a space from which the unit reaches Vault, and behind NAT set the model's `egress-subnets` to the address Vault sees. Each application relates on its own, including member applications.
 
-Each unit writes the role ID, secret ID, Vault's URL and mount to `/var/lib/microcloud/storage-unlock/config.json`, and Vault's CA to `vault-ca.pem` beside it. Both files are readable by root only. They stay when the relation is removed. Until Vault has sent the credentials, the unit adds `waiting for Vault credentials` to its status.
+Vault Transit replaces KV once the `vault` charm offers `vault-transit`. Each unit then gets one Transit key of its own and an AppRole that can only encrypt, decrypt and rewrap with it:
+
+```sh
+juju integrate microcloud:vault-transit vault:vault-transit
+```
+
+Each unit writes the role ID, secret ID, Vault's URL and mount, and over `vault-transit` the name of its Transit key, to `/var/lib/microcloud/storage-unlock/config.json`, in one section per relation. Vault's CA goes beside it, in `vault-ca.pem` or `vault-transit-ca.pem`. The files are readable by root only. They stay when a relation is removed. Until Vault has sent the credentials, the unit adds `waiting for vault-kv credentials` or `waiting for vault-transit credentials` to its status.
 
 With `storage-encryption=vault`, each unit encrypts its disks before it joins the cluster. Vault mode needs Ubuntu 26.04. MicroCloud gets each Ceph disk's LUKS2 mapper, `/dev/mapper/crypt-<luks-uuid>`, and the encrypted zpool `local` in place of the local disk:
 

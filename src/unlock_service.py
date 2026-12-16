@@ -40,6 +40,25 @@ BACKOFF_MAX = 300
 OSD_SERVICE = "snap.microceph.osd.service"
 
 
+def _backend(config: dict, name: str) -> dict | None:
+    """Return the settings of backend ``name`` ("kv" or "transit"), or None.
+
+    Charms before vault-transit wrote one flat KV section.
+    """
+    if "vault_url" in config:
+        return {**config, "ca_file": "vault-ca.pem"} if name == "kv" else None
+    section = config.get(name)
+    return section if isinstance(section, dict) else None
+
+
+def _client(
+    factory: Callable[[str, str], vault_client.VaultClient], backend: dict
+) -> vault_client.VaultClient:
+    client = factory(backend["vault_url"], (CONFIG_DIR / backend["ca_file"]).read_text())
+    client.login(backend["role_id"], backend["secret_id"])
+    return client
+
+
 def unlock_once(
     client_factory: Callable[[str, str], vault_client.VaultClient] = vault_client.VaultClient,
     opened: list[str] | None = None,
@@ -65,20 +84,22 @@ def unlock_once(
     if not closed and not local:
         return failures
 
-    client = client_factory(config["vault_url"], (CONFIG_DIR / "vault-ca.pem").read_text())
-    client.login(config["role_id"], config["secret_id"])
+    kv = _backend(config, "kv")
+    if kv is None:
+        return [*failures, "no Vault settings for the enrolled storage"]
+    client = _client(client_factory, kv)
 
     for uuid in closed:
         path = f"{config['unit']}/luks/{uuid}"
         try:
-            key = client.read_key(config["mount"], path, luks.KEY_SIZE)
+            key = client.read_key(kv["mount"], path, luks.KEY_SIZE)
             try:
                 luks.open_device(luks.device_path(uuid), uuid, key)
             finally:
                 del key
         except vault_client.VaultError as exc:
             if exc.status == 404:
-                failures.append(f"key {config['mount']}/{path} missing from Vault")
+                failures.append(f"key {kv['mount']}/{path} missing from Vault")
             else:
                 failures.append(str(exc))
         except luks.LUKSError as exc:
@@ -91,14 +112,14 @@ def unlock_once(
     if local:
         path = f"{config['unit']}/zfs/{zfs.POOL}"
         try:
-            key = client.read_key(config["mount"], path, zfs.KEY_SIZE)
+            key = client.read_key(kv["mount"], path, zfs.KEY_SIZE)
             try:
                 zfs.load_key(key)
             finally:
                 del key
         except vault_client.VaultError as exc:
             if exc.status == 404:
-                failures.append(f"key {config['mount']}/{path} missing from Vault")
+                failures.append(f"key {kv['mount']}/{path} missing from Vault")
             else:
                 failures.append(str(exc))
         except zfs.ZFSError as exc:

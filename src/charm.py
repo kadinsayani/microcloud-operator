@@ -99,6 +99,7 @@ import storage_health
 import storage_unlock
 import vault
 import vault_client
+import vault_transit
 import zfs
 import zfs_encryption
 from cluster import (
@@ -186,6 +187,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._dpus = DPURelation(self)
         self._ovn_access = ovn_access.OVNAccess(self, self._dpus, self._coordinator)
         self._vault = vault.VaultKv(self)
+        self._vault_transit = vault_transit.VaultTransit(self)
         self._control_plane = ControlPlane()
         self._failure_domains = FailureDomains()
         self._network = UnitNetwork(self.model, self.config)
@@ -252,13 +254,14 @@ class MicroCloudCharm(ops.CharmBase):
             dpu_events.relation_broken,
         ):
             self.framework.observe(event, self._on_cluster_relation_changed)
-        vault_events = self.on[vault.RELATION]
-        for event in (
-            vault_events.relation_joined,
-            vault_events.relation_changed,
-            vault_events.relation_broken,
-        ):
-            self.framework.observe(event, self._on_cluster_relation_changed)
+        for relation_name in (vault.RELATION, vault_transit.RELATION):
+            vault_events = self.on[relation_name]
+            for event in (
+                vault_events.relation_joined,
+                vault_events.relation_changed,
+                vault_events.relation_broken,
+            ):
+                self.framework.observe(event, self._on_cluster_relation_changed)
         # Vault issues a new secret ID by changing the credentials secret.
         self.framework.observe(self.on.secret_changed, self._on_cluster_relation_changed)
         self.framework.observe(self.on.secret_expired, self._on_secret_expired)
@@ -1109,29 +1112,44 @@ class MicroCloudCharm(ops.CharmBase):
         block: nothing needs it until a disk is enrolled.
         """
         self._vault_notes = []
-        if self._vault.relation() is None:
-            return None
+        # A unit enrolled by an earlier charm still has that charm's unlock
+        # service, which cannot read the settings written below. Update it
+        # first, or the next boot leaves the unit's storage locked.
+        if storage_unlock.has_manifest():
+            try:
+                storage_unlock.install()
+            except storage_unlock.StorageUnlockError as exc:
+                return str(exc)
+        for requirer in (self._vault_transit, self._vault):
+            if requirer.relation() is None:
+                continue
+            egress_subnets = self._vault_egress_subnets(requirer.relation_name)
+            if not egress_subnets:
+                self._vault_notes.append(f"no egress subnet for {requirer.relation_name}")
+                continue
+            requirer.request(egress_subnets)
 
-        egress_subnets = self._vault_egress_subnets()
-        if not egress_subnets:
-            self._vault_notes.append("no egress subnet for vault-kv")
-            return None
-        self._vault.request(egress_subnets)
-
-        credentials = self._vault.credentials()
-        if credentials is None:
-            self._vault_notes.append("waiting for Vault credentials")
-            return None
-        try:
-            if vault.write_config(credentials, self.unit.name):
-                logger.info("Wrote the Vault settings for the storage unlock service")
-        except vault.VaultConfigError as exc:
-            return str(exc)
+            credentials = requirer.credentials()
+            if credentials is None:
+                self._vault_notes.append(f"waiting for {requirer.relation_name} credentials")
+                continue
+            try:
+                if vault.write_config(credentials, self.unit.name, requirer.backend):
+                    logger.info(
+                        "Wrote the %s settings for the storage unlock service",
+                        requirer.relation_name,
+                    )
+            except vault.VaultConfigError as exc:
+                return str(exc)
         return None
 
-    def _vault_egress_subnets(self) -> list[str]:
-        """Return the subnets this unit's requests to Vault come from."""
-        network = self._network.binding_network(vault.RELATION)
+    def _vault_related(self) -> bool:
+        """Return whether either Vault relation exists."""
+        return self._vault.relation() is not None or self._vault_transit.relation() is not None
+
+    def _vault_egress_subnets(self, relation_name: str) -> list[str]:
+        """Return the subnets this unit's requests over ``relation_name`` come from."""
+        network = self._network.binding_network(relation_name)
         if network is None:
             return []
         return [str(subnet) for subnet in network.egress_subnets]
@@ -1337,7 +1355,7 @@ class MicroCloudCharm(ops.CharmBase):
         enrolled = self._enrolled_mode()
         if enrolled and enrolled != mode:
             notes.append("storage encryption change applies to new units only")
-        if enrolled == encryption.MODE_VAULT and self._vault.relation() is None:
+        if enrolled == encryption.MODE_VAULT and not self._vault_related():
             notes.append("Vault relation removed, boot unlock still configured")
         return notes
 

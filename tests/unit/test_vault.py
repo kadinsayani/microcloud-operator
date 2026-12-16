@@ -33,6 +33,7 @@ def harness():
 @pytest.fixture
 def files(tmp_path, monkeypatch):
     directory = tmp_path / "storage-unlock"
+    monkeypatch.setattr(vault, "CONFIG_DIR", directory)
     monkeypatch.setattr(vault, "CONFIG_FILE", directory / "config.json")
     monkeypatch.setattr(vault, "CA_FILE", directory / "vault-ca.pem")
     return directory
@@ -149,11 +150,14 @@ def test_write_config_is_root_only(files):
         assert stat.S_IMODE((files / name).stat().st_mode) == 0o600
     assert (files / "vault-ca.pem").read_text() == _CA
     assert json.loads((files / "config.json").read_text()) == {
-        "vault_url": "https://vault.example:8200",
-        "mount": "charm-microcloud-storage",
-        "role_id": "role",
-        "secret_id": "secret",
         "unit": "microcloud-0",
+        "kv": {
+            "vault_url": "https://vault.example:8200",
+            "mount": "charm-microcloud-storage",
+            "role_id": "role",
+            "secret_id": "secret",
+            "ca_file": "vault-ca.pem",
+        },
     }
 
 
@@ -161,13 +165,14 @@ def test_write_config_reports_changes_only(files):
     assert vault.write_config(_credentials(), "microcloud/0") is True
     assert vault.write_config(_credentials(), "microcloud/0") is False
     assert vault.write_config(_credentials("new"), "microcloud/0") is True
-    assert json.loads((files / "config.json").read_text())["secret_id"] == "new"
+    assert json.loads((files / "config.json").read_text())["kv"]["secret_id"] == "new"
     assert not [p for p in files.iterdir() if p.name.startswith(".")]
 
 
 def test_write_config_reports_a_failure(tmp_path, monkeypatch):
     blocker = tmp_path / "file"
     blocker.write_text("")
+    monkeypatch.setattr(vault, "CONFIG_DIR", blocker)
     monkeypatch.setattr(vault, "CONFIG_FILE", blocker / "config.json")
     monkeypatch.setattr(vault, "CA_FILE", blocker / "vault-ca.pem")
     with pytest.raises(vault.VaultConfigError, match="Cannot write"):
@@ -176,3 +181,101 @@ def test_write_config_reports_a_failure(tmp_path, monkeypatch):
 
 def test_key_prefix():
     assert vault.key_prefix("microcloud/12") == "microcloud-12"
+
+
+def test_each_backend_has_its_own_section_and_ca(files):
+    transit = vault.Credentials(
+        "https://vault.example:8200", "transit-ca", "charm-transit", "r2", "s2", "microcloud-0"
+    )
+    vault.write_config(_credentials(), "microcloud/0", vault.BACKEND_KV)
+    vault.write_config(transit, "microcloud/0", vault.BACKEND_TRANSIT)
+
+    config = json.loads((files / "config.json").read_text())
+    assert config["kv"]["secret_id"] == "secret"
+    assert config["transit"] == {
+        "vault_url": "https://vault.example:8200",
+        "mount": "charm-transit",
+        "key_name": "microcloud-0",
+        "role_id": "r2",
+        "secret_id": "s2",
+        "ca_file": "vault-transit-ca.pem",
+    }
+    assert (files / "vault-transit-ca.pem").read_text() == "transit-ca"
+    assert (files / "vault-ca.pem").read_text() == _CA
+
+
+def test_a_flat_config_from_before_vault_transit_reads_as_kv(files):
+    files.mkdir()
+    (files / "config.json").write_text(
+        json.dumps(
+            {
+                "vault_url": "https://v:8200",
+                "mount": "m",
+                "role_id": "r",
+                "secret_id": "s",
+                "unit": "microcloud-0",
+            }
+        )
+    )
+    assert vault.read_config() == {
+        "unit": "microcloud-0",
+        "kv": {
+            "vault_url": "https://v:8200",
+            "mount": "m",
+            "role_id": "r",
+            "secret_id": "s",
+            "ca_file": "vault-ca.pem",
+        },
+    }
+
+
+_TRANSIT_META = """
+name: microcloud
+requires:
+  vault-transit:
+    interface: vault-transit
+"""
+
+
+@pytest.fixture
+def transit_harness():
+    harness = ops.testing.Harness(ops.CharmBase, meta=_TRANSIT_META)
+    harness.set_leader(True)
+    harness.begin()
+    yield harness
+    harness.cleanup()
+
+
+def test_transit_credentials_need_the_key_name(transit_harness):
+    import vault_transit
+
+    harness = transit_harness
+    requirer = vault_transit.VaultTransit(harness.charm)
+    rel_id = harness.add_relation("vault-transit", "vault")
+    harness.add_relation_unit(rel_id, "vault/0")
+    requirer.request(["10.0.0.5/32"])
+    nonce = harness.get_relation_data(rel_id, "microcloud/0")["nonce"]
+    # No mount suffix: the Transit mount is the provider's.
+    assert harness.get_relation_data(rel_id, "microcloud") == {}
+
+    content = {"role-id": "role", "role-secret-id": "secret"}
+    secret_id = harness.add_model_secret("vault", content)
+    harness.grant_secret(secret_id, "microcloud/0")
+    harness.update_relation_data(
+        rel_id,
+        "vault",
+        {
+            "vault_url": "https://vault.example:8200",
+            "ca_certificate": _CA,
+            "mount": "charm-microcloud-transit",
+            "credentials": json.dumps({nonce: secret_id}),
+        },
+    )
+    assert requirer.credentials() is None
+
+    harness.set_secret_content(secret_id, {**content, "key-name": "microcloud-0"})
+    credentials = requirer.credentials()
+    assert (credentials.mount, credentials.key_name) == (
+        "charm-microcloud-transit",
+        "microcloud-0",
+    )

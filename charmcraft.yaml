@@ -156,6 +156,10 @@ requires:
     interface: vault-kv
     limit: 1
     optional: true
+  vault-transit:
+    interface: vault-transit
+    limit: 1
+    optional: true
 
 storage:
   local:

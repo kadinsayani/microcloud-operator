@@ -289,6 +289,9 @@ class TestStorageEncryptionNotes:
         stub._storage_local_path.return_value = local
         stub._stored.storage_encryption_mode = enrolled
         stub._enrolled_mode.side_effect = lambda: MicroCloudCharm._enrolled_mode(stub)
+        stub._vault_transit = MagicMock()
+        stub._vault_transit.relation.return_value = None
+        stub._vault_related.side_effect = lambda: MicroCloudCharm._vault_related(stub)
         with patch("charm.storage_unlock.has_manifest", return_value=False):
             return MicroCloudCharm._storage_encryption_notes(stub)
 
@@ -315,22 +318,72 @@ class TestStorageEncryptionNotes:
 
 
 class TestReconcileVault:
-    def _reconcile(self, *, related=True, subnets=("10.0.0.5/32",), credentials=None, error=None):
+    def _reconcile(
+        self,
+        *,
+        related=True,
+        subnets=("10.0.0.5/32",),
+        credentials=None,
+        error=None,
+        transit=False,
+        transit_credentials=None,
+    ):
         import vault
         from charm import MicroCloudCharm
 
         stub = MagicMock(spec=MicroCloudCharm)
         stub.unit.name = "microcloud/0"
-        stub._vault = MagicMock()
+        stub._vault = MagicMock(relation_name="vault-kv", backend="kv")
+        stub._vault_transit = MagicMock(relation_name="vault-transit", backend="transit")
+        stub._vault_transit.relation.return_value = MagicMock() if transit else None
+        stub._vault_transit.credentials.return_value = transit_credentials
         stub._vault_notes = []
         stub._vault.relation.return_value = MagicMock() if related else None
         stub._vault.credentials.return_value = credentials
         stub._vault_egress_subnets.return_value = list(subnets)
-        with patch("charm.vault.write_config", return_value=True) as write:
+        with (
+            patch("charm.vault.write_config", return_value=True) as write,
+            patch("charm.storage_unlock.has_manifest", return_value=False),
+        ):
             if error:
                 write.side_effect = vault.VaultConfigError(error)
             problem = MicroCloudCharm._reconcile_vault(stub)
         return problem, stub, write
+
+    def _reconcile_enrolled(self, install_error=None):
+        """Reconcile on a unit with enrolled storage; return the problem and the calls in order."""
+        import storage_unlock
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub.unit.name = "microcloud/0"
+        stub._vault = MagicMock(relation_name="vault-kv", backend="kv")
+        stub._vault.credentials.return_value = self._credentials()
+        stub._vault_transit = MagicMock(relation_name="vault-transit", backend="transit")
+        stub._vault_transit.relation.return_value = None
+        stub._vault_egress_subnets.return_value = ["10.0.0.5/32"]
+        calls = MagicMock()
+        with (
+            patch("charm.vault.write_config", return_value=True) as write,
+            patch("charm.storage_unlock.has_manifest", return_value=True),
+            patch("charm.storage_unlock.install") as install,
+        ):
+            calls.attach_mock(write, "write_config")
+            calls.attach_mock(install, "install")
+            if install_error:
+                install.side_effect = storage_unlock.StorageUnlockError(install_error)
+            problem = MicroCloudCharm._reconcile_vault(stub)
+        return problem, [name for name, _, _ in calls.mock_calls]
+
+    def test_an_enrolled_unit_gets_the_unlock_service_before_new_settings(self):
+        problem, calls = self._reconcile_enrolled()
+        assert problem is None
+        assert calls == ["install", "write_config"]
+
+    def test_a_failed_unlock_service_update_blocks_before_new_settings(self):
+        problem, calls = self._reconcile_enrolled(install_error="systemctl enable: failed")
+        assert problem == "systemctl enable: failed"
+        assert calls == ["install"]
 
     def _credentials(self):
         import vault
@@ -348,7 +401,7 @@ class TestReconcileVault:
         problem, stub, write = self._reconcile()
         assert problem is None
         stub._vault.request.assert_called_once_with(["10.0.0.5/32"])
-        assert stub._vault_notes == ["waiting for Vault credentials"]
+        assert stub._vault_notes == ["waiting for vault-kv credentials"]
         write.assert_not_called()
 
     def test_no_egress_subnet(self):
@@ -362,7 +415,28 @@ class TestReconcileVault:
         problem, stub, write = self._reconcile(credentials=credentials)
         assert problem is None
         assert stub._vault_notes == []
-        write.assert_called_once_with(credentials, "microcloud/0")
+        write.assert_called_once_with(credentials, "microcloud/0", "kv")
+
+    def test_writes_each_relations_settings_to_its_own_section(self):
+        import vault
+
+        kv = self._credentials()
+        transit = vault.Credentials(
+            "https://vault:8200", "ca", "transit", "r", "s", "microcloud-0"
+        )
+        problem, stub, write = self._reconcile(
+            credentials=kv, transit=True, transit_credentials=transit
+        )
+        assert problem is None
+        assert [c.args for c in write.call_args_list] == [
+            (transit, "microcloud/0", "transit"),
+            (kv, "microcloud/0", "kv"),
+        ]
+
+    def test_waits_for_transit_credentials_only_on_its_own_relation(self):
+        problem, stub, _ = self._reconcile(related=False, transit=True)
+        assert problem is None
+        assert stub._vault_notes == ["waiting for vault-transit credentials"]
 
     def test_blocks_when_the_settings_cannot_be_written(self):
         problem, _, _ = self._reconcile(credentials=self._credentials(), error="Cannot write x")
@@ -378,11 +452,11 @@ class TestReconcileVault:
         stub._network.binding_network.return_value.egress_subnets = [
             ipaddress.ip_network("10.0.0.5/32")
         ]
-        assert MicroCloudCharm._vault_egress_subnets(stub) == ["10.0.0.5/32"]
+        assert MicroCloudCharm._vault_egress_subnets(stub, "vault-kv") == ["10.0.0.5/32"]
         stub._network.binding_network.assert_called_once_with("vault-kv")
 
         stub._network.binding_network.return_value = None
-        assert MicroCloudCharm._vault_egress_subnets(stub) == []
+        assert MicroCloudCharm._vault_egress_subnets(stub, "vault-kv") == []
 
 
 class TestEncryptedStorage:

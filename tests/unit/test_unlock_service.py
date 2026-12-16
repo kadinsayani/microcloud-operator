@@ -352,3 +352,30 @@ def test_the_manifest_records_the_local_pool(config_dir):
         patch("storage_unlock.zfs.key_unavailable", return_value=False),
     ):
         assert storage_unlock.locked() == []
+
+
+def test_a_sectioned_config_opens_disks_with_the_kv_settings(config_dir, opened):
+    (config_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "unit": "microcloud-0",
+                "kv": {
+                    "vault_url": "https://vault:8200",
+                    "mount": "charm-microcloud-storage",
+                    "role_id": "role",
+                    "secret_id": "secret",
+                    "ca_file": "vault-ca.pem",
+                },
+            }
+        )
+    )
+    uuids = []
+    assert unlock_service.unlock_once(FakeClient(), opened=uuids) == []
+    assert sorted(uuids) == [A, B]
+
+
+def test_no_settings_for_enrolled_disks_is_a_failure(config_dir, opened):
+    (config_dir / "config.json").write_text(json.dumps({"unit": "microcloud-0"}))
+    assert unlock_service.unlock_once(FakeClient()) == [
+        "no Vault settings for the enrolled storage"
+    ]
