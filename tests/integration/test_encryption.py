@@ -1,6 +1,8 @@
-"""Storage encryption with keys in Vault KV.
+"""Storage encryption with keys in Vault KV, then moved to Vault Transit.
 
 Skipped unless pytest runs with --encryption ("tox -e integration-encryption").
+The Transit tests also need --transit, a vault charm channel that offers
+vault-transit; they run last, and move the KV keys of the deployment.
 The units need Ubuntu 26.04 virtual machines with block storage: pass
 --constraints "virt-type=virtual-machine" on LXD, where the default "loop"
 directives give each unit a local and a Ceph disk. On MAAS, create pools for
@@ -14,8 +16,10 @@ then encrypts every disk before it joins the cluster.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+from collections.abc import Iterator
 from pathlib import Path
 
 import jubilant
@@ -48,7 +52,9 @@ MOUNT = f"charm-{MICROCLOUD_CHARM}-storage"
 UNLOCK_SERVICE = "microcloud-storage-unlock.service"
 # The unlock service backs off to 5 minutes between attempts.
 UNLOCK_TIMEOUT_IN_SECONDS = 7 * 60
-NEEDS_VAULT = "storage-encryption=vault requires the vault-kv relation"
+NEEDS_VAULT = "storage-encryption=vault requires the vault-transit or vault-kv relation"
+WRAPPED_KEY = "com.canonical.microcloud:wrapped-key"
+UNLOCK_CONFIG = "/var/lib/microcloud/storage-unlock/config.json"
 
 
 def encrypted_config() -> dict[str, str]:
@@ -239,3 +245,91 @@ def unlocked(juju: jubilant.Juju, unit: str) -> None:
         f"the key of {unit}'s local pool after unsealing",
     )
     eventually(lambda: osds_up(juju), UNLOCK_TIMEOUT_IN_SECONDS, "every OSD after unsealing")
+
+
+def tokens(juju: jubilant.Juju, unit: str) -> dict[str, str]:
+    """Return the wrapped key in each of ``unit``'s LUKS headers, by mapper name."""
+    found = {}
+    for name in mappers(juju, unit):
+        device = re.search(r"device:\s+(\S+)", ssh(juju, unit, f"cryptsetup status {name}")).group(
+            1
+        )
+        metadata = json.loads(
+            ssh(juju, unit, f"cryptsetup luksDump --dump-json-metadata {device}")
+        )
+        for token in metadata["tokens"].values():
+            if token["type"] == "microcloud-vault":
+                found[name] = token["wrapped_key"]
+    return found
+
+
+def pool_wrapped_key(juju: jubilant.Juju, unit: str) -> str:
+    return snap_zfs(juju, unit, f"zfs get -H -o value {WRAPPED_KEY} local").strip()
+
+
+def moved(juju: jubilant.Juju) -> bool:
+    for unit in unit_names(juju):
+        if set(tokens(juju, unit)) != set(mappers(juju, unit)):
+            return False
+        if not pool_wrapped_key(juju, unit).startswith("vault:v"):
+            return False
+    return True
+
+
+@pytest.mark.transit
+def test_relating_vault_transit_moves_the_keys_off_kv(
+    juju: jubilant.Juju, request: pytest.FixtureRequest
+) -> None:
+    juju.refresh(VAULT, channel=request.config.getoption("--transit"))
+    juju.wait(lambda status: jubilant.all_active(status, VAULT), timeout=DEPLOY_TIMEOUT_IN_SECONDS)
+    juju.integrate(f"{MICROCLOUD_CHARM}:vault-transit", f"{VAULT}:vault-transit")
+    eventually(lambda: moved(juju), DEPLOY_TIMEOUT_IN_SECONDS, "every key wrapped by Transit")
+    juju.wait(
+        lambda status: jubilant.all_active(status, MICROCLOUD_CHARM, VAULT),
+        error=lambda status: jubilant.any_error(status, MICROCLOUD_CHARM, VAULT),
+        timeout=DEPLOY_TIMEOUT_IN_SECONDS,
+    )
+
+    for unit in unit_names(juju):
+        prefix = unit.replace("/", "-")
+        # kv list exits 2 for a path with nothing under it.
+        assert "No value found" in vault(juju, f"kv list {MOUNT}/{prefix}/luks 2>&1 || true")
+        assert "No value found" in vault(juju, f"kv list {MOUNT}/{prefix}/zfs 2>&1 || true")
+        status = juju.status().apps[MICROCLOUD_CHARM].units[unit].workload_status.message
+        assert "interim Vault KV" not in status and "Moving" not in status, (unit, status)
+
+
+@pytest.mark.transit
+def test_a_reboot_unlocks_everything_with_wrapped_keys(juju: jubilant.Juju) -> None:
+    unit = unit_names(juju)[-1]
+    reboot(juju, unit)
+    unlocked(juju, unit)
+
+
+@pytest.mark.transit
+def test_a_rotated_transit_key_is_rewrapped(juju: jubilant.Juju) -> None:
+    unit = unit_names(juju)[-1]
+    transit = json.loads(ssh(juju, unit, f"cat {UNLOCK_CONFIG}"))["transit"]
+    vault(juju, f"write -f {transit['mount']}/keys/{transit['key_name']}/rotate")
+    with juju_update_status_every(juju, "1m"):
+        eventually(
+            lambda: (
+                all(w.startswith("vault:v2:") for w in tokens(juju, unit).values())
+                and pool_wrapped_key(juju, unit).startswith("vault:v2:")
+            ),
+            5 * 60,
+            f"{unit}'s keys rewrapped by the new Transit key version",
+        )
+    reboot(juju, unit)
+    unlocked(juju, unit)
+
+
+@contextlib.contextmanager
+def juju_update_status_every(juju: jubilant.Juju, interval: str) -> Iterator[None]:
+    """Run update-status every ``interval`` while the block runs."""
+    before = juju.model_config()["update-status-hook-interval"]
+    juju.model_config({"update-status-hook-interval": interval})
+    try:
+        yield
+    finally:
+        juju.model_config({"update-status-hook-interval": before})

@@ -101,18 +101,31 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         ),
     )
 
+    parser.addoption(
+        "--transit",
+        default="",
+        action="store",
+        help=(
+            "A vault charm channel that offers vault-transit. With --encryption, "
+            "the Vault Transit tests refresh Vault to it and move the keys off KV."
+        ),
+    )
+
 
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "prodstack: needs Prodstack MAAS machines with disks")
     config.addinivalue_line(
         "markers", "encryption: needs Ubuntu 26.04 virtual machines with block storage"
     )
+    config.addinivalue_line("markers", "transit: needs a vault charm that offers vault-transit")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     gates = {
         "prodstack": "needs --prodstack (tox -e integration-prodstack)",
         "encryption": "needs --encryption (tox -e integration-encryption)",
+        # Until the vault charm offers vault-transit, which the TLS team builds.
+        "transit": "needs --transit <vault channel with vault-transit>",
     }
     for marker, reason in gates.items():
         if config.getoption(f"--{marker}"):
