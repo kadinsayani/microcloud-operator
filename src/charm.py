@@ -211,6 +211,8 @@ class MicroCloudCharm(ops.CharmBase):
         # Problems with this unit's DPUs, reported in its status.
         self._dpu_notes: list[str] = []
         self._vault_notes: list[str] = []
+        # Set by update-status: the pass that rewraps stale Transit keys.
+        self._rewrap_due = False
 
         self._cos_agent = COSAgentProvider(
             self,
@@ -338,6 +340,7 @@ class MicroCloudCharm(ops.CharmBase):
         self._reconcile()
 
     def _on_update_status(self, event: ops.UpdateStatusEvent) -> None:
+        self._rewrap_due = True
         self._reconcile()
 
     def _on_join_session_ended(self, event: JoinSessionEndedEvent) -> None:
@@ -1185,6 +1188,8 @@ class MicroCloudCharm(ops.CharmBase):
         local_left = storage_unlock.local_enrolled() and escrow.local_in_kv()
         count = len(devices_left) + int(local_left)
         if not count:
+            if self._rewrap_due and self._vault_transit.relation() is not None:
+                self._rewrap_transit_keys()
             return
         if self._vault_transit.relation() is None:
             self._vault_notes.append("keys in interim Vault KV")
@@ -1211,6 +1216,27 @@ class MicroCloudCharm(ops.CharmBase):
         except (vault_client.VaultError, luks.LUKSError, zfs.ZFSError) as exc:
             logger.error("Cannot move keys to Vault Transit: %s", exc)
             self._vault_notes.append(f"cannot move keys to Vault Transit: {exc}")
+
+    def _rewrap_transit_keys(self) -> None:
+        """Rewrap the keys an older version of the unit's Transit key wrapped.
+
+        Runs on update-status, so a rotated Transit key reaches every disk
+        within one interval and the old version can be retired.
+        """
+        transit, problem = self._escrow_for(self._vault_transit)
+        if problem is not None:
+            return
+        try:
+            count = escrow.rewrap(
+                transit,
+                [luks.device_path(uuid) for uuid in storage_unlock.enrolled()],
+                storage_unlock.local_enrolled(),
+            )
+        except (vault_client.VaultError, luks.LUKSError, zfs.ZFSError) as exc:
+            logger.warning("Cannot rewrap keys with the latest Transit key: %s", exc)
+            return
+        if count:
+            logger.info("Rewrapped %d keys with the latest Transit key", count)
 
     def _vault_related(self) -> bool:
         """Return whether either Vault relation exists."""

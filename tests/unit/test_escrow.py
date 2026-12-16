@@ -297,3 +297,37 @@ def test_a_next_key_that_never_reached_the_pool_is_applied(keys, pool):
     escrow.move_local(keys, kv)
     assert pool.key == new
     assert pool.properties == {zfs.WRAPPED_KEY: f"vault:v1:{new.hex()}"}
+
+
+class Rotating(Transit):
+    def __init__(self, latest):
+        super().__init__()
+        self.latest = latest
+        self.rewrapped = []
+
+    def transit_latest_version(self, mount, key_name):
+        return self.latest
+
+    def transit_rewrap(self, mount, key_name, wrapped):
+        self.rewrapped.append(wrapped)
+        return wrapped.replace("vault:v1:", f"vault:v{self.latest}:")
+
+
+def test_rewrap_replaces_only_stale_wrapped_keys(disk, tmp_path):
+    transit = Rotating(latest=2)
+    keys = escrow.TransitEscrow(transit, MOUNT, KEY_NAME, pending_dir=tmp_path)
+    disk.tokens = {"/dev/a": "vault:v1:aa", "/dev/b": "vault:v2:bb"}
+    luks.read_token.side_effect = lambda d: (0, disk.tokens[d]) if d in disk.tokens else None
+    luks.write_token.side_effect = disk.tokens.__setitem__
+    disk.properties[zfs.WRAPPED_KEY] = "vault:v1:cc"
+    with patch.object(zfs, "set_user_property", side_effect=disk.properties.__setitem__):
+        assert escrow.rewrap(keys, ["/dev/a", "/dev/b", "/dev/c"], local=True) == 2
+    assert disk.tokens == {"/dev/a": "vault:v2:aa", "/dev/b": "vault:v2:bb"}
+    assert disk.properties[zfs.WRAPPED_KEY] == "vault:v2:cc"
+
+
+def test_rewrap_asks_vault_nothing_without_wrapped_keys(disk, tmp_path):
+    transit = Rotating(latest=2)
+    transit.transit_latest_version = None  # must not be called
+    keys = escrow.TransitEscrow(transit, MOUNT, KEY_NAME, pending_dir=tmp_path)
+    assert escrow.rewrap(keys, ["/dev/a"], local=False) == 0

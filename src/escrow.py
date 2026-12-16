@@ -120,6 +120,17 @@ class TransitEscrow:
         """Return the key ``wrapped`` holds."""
         return self._client.transit_decrypt(self._mount, self._key_name, wrapped, size)
 
+    def rewrap_stale(self, wrapped: list[str]) -> dict[str, str]:
+        """Return each of ``wrapped`` that an older Transit key version made, wrapped again.
+
+        Vault rewraps without returning the key, so the unit never sees it.
+        """
+        if not wrapped:
+            return {}
+        latest = self._client.transit_latest_version(self._mount, self._key_name)
+        stale = [w for w in wrapped if vault_client.wrapped_version(w) < latest]
+        return {w: self._client.transit_rewrap(self._mount, self._key_name, w) for w in stale}
+
     def ours(self, wrapped: str, size: int) -> bool:
         """Return whether this unit's Transit key unwraps ``wrapped``."""
         try:
@@ -259,6 +270,28 @@ def move_local(transit: TransitEscrow, kv: KVEscrow) -> None:
         zfs.set_user_property(zfs.WRAPPED_KEY, pending)
         zfs.clear_user_property(zfs.WRAPPED_KEY_NEXT)
     kv.destroy_local()
+
+
+def rewrap(transit: TransitEscrow, luks_devices: list[str], local: bool) -> int:
+    """Rewrap the wrapped keys on these disks that an older Transit key version made.
+
+    The token or property is replaced in one command, so a pass that stops
+    leaves each disk with its old or its new wrapped key, and both unwrap.
+    Returns how many it rewrapped.
+    """
+    found: dict[str, str] = {}
+    for device in luks_devices:
+        token = luks.read_token(device)
+        if token is not None:
+            found[device] = token[1]
+    pool = zfs.user_property(zfs.WRAPPED_KEY) if local else None
+    rewrapped = transit.rewrap_stale([*found.values(), *([pool] if pool else [])])
+    for device, wrapped in found.items():
+        if wrapped in rewrapped:
+            luks.write_token(device, rewrapped[wrapped])
+    if pool in rewrapped:
+        zfs.set_user_property(zfs.WRAPPED_KEY, rewrapped[pool])
+    return len(rewrapped)
 
 
 def _write_private(path: Path, content: str) -> None:

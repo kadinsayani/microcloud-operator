@@ -3509,6 +3509,7 @@ class TestMoveKeysToTransit:
         from charm import MicroCloudCharm
 
         stub = MagicMock(spec=MicroCloudCharm)
+        stub._rewrap_due = False
         stub._vault_notes = []
         stub._vault = MagicMock()
         stub._vault_transit = MagicMock()
@@ -3561,3 +3562,20 @@ class TestMoveKeysToTransit:
         stub, _, move_local = self._run(local=True, error=luks.LUKSError("busy"))
         move_local.assert_not_called()
         assert stub._vault_notes == ["cannot move keys to Vault Transit: busy"]
+
+    def test_rewraps_on_update_status_once_nothing_is_in_kv(self):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub._rewrap_due = True
+        stub._vault_transit = MagicMock()
+        with (
+            patch("charm.storage_unlock.enrolled", return_value=[]),
+            patch("charm.storage_unlock.local_enrolled", return_value=False),
+        ):
+            MicroCloudCharm._move_keys_to_transit(stub)
+            stub._rewrap_transit_keys.assert_called_once_with()
+            stub._rewrap_due = False
+            stub._rewrap_transit_keys.reset_mock()
+            MicroCloudCharm._move_keys_to_transit(stub)
+            stub._rewrap_transit_keys.assert_not_called()
