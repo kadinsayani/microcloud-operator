@@ -1,13 +1,14 @@
 # Copyright 2026 Canonical Ltd.
 # See LICENSE file for licensing details.
 
-"""A small Vault client: AppRole login and KV version 2.
+"""A small Vault client: AppRole login, Transit and KV version 2.
 
 It uses the Python standard library only, because the storage unlock service
 runs it at boot with the host's python3, outside the charm's virtualenv.
 
-Keys are stored base64-encoded in the field "key". ``decode_key`` checks the
-length of what comes back, because the tools that take a key on stdin
+Keys are stored base64-encoded in the field "key" under KV, or wrapped by a
+Transit key as "vault:v<N>:<base64>". Both ways check the length of what
+comes back, because the tools that take a key on stdin
 (``zfs load-key``, ``cryptsetup --key-file -``) treat every byte as part of it.
 """
 
@@ -23,6 +24,7 @@ from typing import Any
 
 KEY_FIELD = "key"
 TIMEOUT = 10
+_WRAPPED_PREFIX = "vault:v"
 
 
 class VaultError(Exception):
@@ -44,8 +46,22 @@ def decode_key(data: dict[str, Any], size: int) -> bytes:
         key = base64.b64decode(str(data[KEY_FIELD]), validate=True)
     except (KeyError, ValueError) as exc:
         raise VaultError(f"Stored key is not base64 in the {KEY_FIELD!r} field") from exc
+    return _check_length(key, size, "Stored key")
+
+
+def wrapped_version(wrapped: str) -> int:
+    """Return the Transit key version that wrapped ``wrapped``, as "vault:v<N>:..." says."""
+    if not wrapped.startswith(_WRAPPED_PREFIX):
+        raise VaultError("Wrapped key does not start with vault:v")
+    version, sep, _ = wrapped[len(_WRAPPED_PREFIX) :].partition(":")
+    if not sep or not version.isdigit():
+        raise VaultError("Wrapped key has no version")
+    return int(version)
+
+
+def _check_length(key: bytes, size: int, what: str) -> bytes:
     if len(key) != size:
-        raise VaultError(f"Stored key is {len(key)} bytes, not {size}")
+        raise VaultError(f"{what} is {len(key)} bytes, not {size}")
     return key
 
 
@@ -160,3 +176,68 @@ class VaultClient:
         if data is None:
             raise VaultError(f"No key at {mount}/{path}", 404)
         return decode_key(data, size)
+
+    def kv_destroy(self, mount: str, path: str) -> None:
+        """Delete every version of ``path`` and its metadata, so nothing can undelete it."""
+        try:
+            self._request("DELETE", f"{mount}/metadata/{urllib.parse.quote(path.strip('/'))}")
+        except VaultError as exc:
+            if exc.status != 404:
+                raise
+
+    @staticmethod
+    def _transit_path(mount: str, action: str, key_name: str) -> str:
+        return f"{mount}/{action}/{urllib.parse.quote(key_name, safe='')}"
+
+    def transit_encrypt(self, mount: str, key_name: str, key: bytes) -> str:
+        """Return ``key`` wrapped by the Transit key ``key_name``. Vault stores nothing."""
+        reply = self._request(
+            "POST",
+            self._transit_path(mount, "encrypt", key_name),
+            {"plaintext": base64.b64encode(key).decode()},
+        )
+        wrapped = str((reply.get("data") or {}).get("ciphertext") or "")
+        wrapped_version(wrapped)
+        return wrapped
+
+    def transit_decrypt(self, mount: str, key_name: str, wrapped: str, size: int) -> bytes:
+        """Return the key in ``wrapped``, which must be ``size`` bytes long."""
+        reply = self._request(
+            "POST", self._transit_path(mount, "decrypt", key_name), {"ciphertext": wrapped}
+        )
+        try:
+            key = base64.b64decode(str((reply.get("data") or {})["plaintext"]), validate=True)
+        except (KeyError, ValueError) as exc:
+            raise VaultError("Transit decrypt returned no base64 plaintext") from exc
+        return _check_length(key, size, "Unwrapped key")
+
+    def transit_rewrap(self, mount: str, key_name: str, wrapped: str) -> str:
+        """Return ``wrapped`` wrapped again by the latest version of ``key_name``.
+
+        Vault never returns the key itself.
+        """
+        reply = self._request(
+            "POST", self._transit_path(mount, "rewrap", key_name), {"ciphertext": wrapped}
+        )
+        rewrapped = str((reply.get("data") or {}).get("ciphertext") or "")
+        wrapped_version(rewrapped)
+        return rewrapped
+
+    def transit_latest_version(self, mount: str, key_name: str) -> int:
+        """Return the latest version of the Transit key ``key_name``."""
+        reply = self._request("GET", self._transit_path(mount, "keys", key_name))
+        try:
+            return int((reply.get("data") or {})["latest_version"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise VaultError(f"Transit key {key_name} has no latest_version") from exc
+
+    def wrap_new_key(self, mount: str, key_name: str, size: int) -> tuple[bytes, str]:
+        """Return a new random key and its wrapped form, once Vault has unwrapped it.
+
+        A key is used on a disk only after this proves the unit can get it back.
+        """
+        key = new_key(size)
+        wrapped = self.transit_encrypt(mount, key_name, key)
+        if self.transit_decrypt(mount, key_name, wrapped, size) != key:
+            raise VaultError(f"Transit key {key_name} does not unwrap what it wrapped")
+        return key, wrapped

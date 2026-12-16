@@ -45,6 +45,12 @@ class FakeVault:
 
         if token != "token":
             raise self._error(url, 403, ["permission denied"])
+        if request.get_method() == "DELETE":
+            data_path = path.replace("/metadata/", "/data/", 1)
+            if data_path not in self.store:
+                raise self._error(url, 404, [])
+            del self.store[data_path]
+            return self._reply({})
         if request.get_method() == "GET":
             if path not in self.store:
                 raise self._error(url, 404, [])
@@ -169,3 +175,105 @@ def test_module_uses_the_standard_library_only():
         if isinstance(node, ast.ImportFrom) and node.module
     }
     assert modules <= sys.stdlib_module_names
+
+
+class FakeTransit:
+    """Answers AppRole login and the Transit calls for one mount, like Vault would."""
+
+    MOUNT = "charm-microcloud-transit"
+
+    def __init__(self):
+        self.keys = {"microcloud-0": 1}
+        self.requests: list[tuple[str, str, dict | None]] = []
+        self.tamper = False
+
+    def _reply(self, body):
+        return io.BytesIO(json.dumps(body).encode())
+
+    def __call__(self, request, timeout):
+        url = request.full_url
+        body = json.loads(request.data) if request.data else None
+        path = url.split("/v1/", 1)[1]
+        self.requests.append((request.get_method(), path, body))
+        if path == "auth/approle/login":
+            return self._reply({"auth": {"client_token": "token"}})
+        mount, action, name = path.split("/", 2)
+        if mount != self.MOUNT or name not in self.keys:
+            raise urllib.error.HTTPError(url, 403, "denied", {}, io.BytesIO(b"{}"))
+        version = self.keys[name]
+        if action == "keys":
+            return self._reply({"data": {"latest_version": version}})
+        if action == "encrypt":
+            return self._reply({"data": {"ciphertext": f"vault:v{version}:{body['plaintext']}"}})
+        payload = body["ciphertext"].split(":", 2)[2]
+        if action == "rewrap":
+            return self._reply({"data": {"ciphertext": f"vault:v{version}:{payload}"}})
+        if self.tamper:
+            payload = base64.b64encode(b"\0" * len(base64.b64decode(payload))).decode()
+        return self._reply({"data": {"plaintext": payload}})
+
+
+@pytest.fixture
+def transit():
+    return FakeTransit()
+
+
+def _transit_client(transit):
+    client = VaultClient("https://vault:8200", "", opener=transit)
+    client.login("role", "secret")
+    return client
+
+
+def test_wrap_new_key_returns_a_key_vault_has_unwrapped(transit):
+    key, wrapped = _transit_client(transit).wrap_new_key(transit.MOUNT, "microcloud-0", 32)
+    assert len(key) == 32
+    assert wrapped.startswith("vault:v1:")
+    assert [r[1] for r in transit.requests[1:]] == [
+        f"{transit.MOUNT}/encrypt/microcloud-0",
+        f"{transit.MOUNT}/decrypt/microcloud-0",
+    ]
+
+
+def test_wrap_new_key_refuses_a_key_that_does_not_come_back(transit):
+    transit.tamper = True
+    with pytest.raises(VaultError, match="does not unwrap what it wrapped"):
+        _transit_client(transit).wrap_new_key(transit.MOUNT, "microcloud-0", 32)
+
+
+def test_decrypt_checks_the_length(transit):
+    client = _transit_client(transit)
+    wrapped = client.transit_encrypt(transit.MOUNT, "microcloud-0", b"k" * 32)
+    assert client.transit_decrypt(transit.MOUNT, "microcloud-0", wrapped, 32) == b"k" * 32
+    with pytest.raises(VaultError, match="Unwrapped key is 32 bytes, not 128"):
+        client.transit_decrypt(transit.MOUNT, "microcloud-0", wrapped, 128)
+
+
+def test_another_units_key_is_refused(transit):
+    with pytest.raises(VaultError, match="403"):
+        _transit_client(transit).transit_encrypt(transit.MOUNT, "microcloud-1", b"k")
+
+
+def test_rewrap_and_latest_version_follow_a_rotation(transit):
+    client = _transit_client(transit)
+    wrapped = client.transit_encrypt(transit.MOUNT, "microcloud-0", b"k" * 32)
+    transit.keys["microcloud-0"] = 3
+    assert client.transit_latest_version(transit.MOUNT, "microcloud-0") == 3
+    rewrapped = client.transit_rewrap(transit.MOUNT, "microcloud-0", wrapped)
+    assert vault_client.wrapped_version(wrapped) == 1
+    assert vault_client.wrapped_version(rewrapped) == 3
+
+
+@pytest.mark.parametrize("wrapped", ["", "v1:abc", "vault:vx:abc", "vault:v2"])
+def test_a_malformed_wrapped_key_is_refused(wrapped):
+    with pytest.raises(VaultError):
+        vault_client.wrapped_version(wrapped)
+
+
+def test_kv_destroy_deletes_the_metadata_and_ignores_a_missing_path(vault):
+    client = _client(vault)
+    client.kv_destroy("charm-microcloud-storage", "microcloud-0/luks/u1")
+    method, url, _, _ = vault.requests[-1]
+    assert (method, url) == (
+        "DELETE",
+        "https://vault:8200/v1/charm-microcloud-storage/metadata/microcloud-0/luks/u1",
+    )
