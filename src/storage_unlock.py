@@ -142,6 +142,11 @@ def enrolled() -> list[str]:
     return list(_manifest().get("luks", []))
 
 
+def local_enrolled() -> bool:
+    """Return whether the manifest has the local pool."""
+    return bool(_manifest().get("local"))
+
+
 def local_locked() -> bool:
     """Return whether the enrolled local pool is imported with its key not loaded."""
     if not _manifest().get("local"):

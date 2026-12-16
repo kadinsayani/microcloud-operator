@@ -172,6 +172,38 @@ def create(device: str, key: bytes, wrapped: str | None = None) -> None:
     _run("zpool", "set", "autotrim=on", POOL)
 
 
+def key_matches(key: bytes) -> bool:
+    """Return whether ``key`` is the pool's key, without loading it."""
+    _check_key(key)
+    try:
+        _run("zfs", "load-key", "-n", "-L", "prompt", POOL, key=key)
+    except ZFSError as exc:
+        if "incorrect key" in str(exc).lower():
+            return False
+        raise
+    return True
+
+
+def change_key(key: bytes) -> None:
+    """Make ``key`` the pool's key. Its data stays encrypted with the same master key."""
+    _check_key(key)
+    _run(
+        "zfs",
+        "change-key",
+        "-o",
+        "keylocation=prompt",
+        "-o",
+        "keyformat=raw",
+        POOL,
+        key=key,
+    )
+
+
+def clear_user_property(name: str) -> None:
+    """Remove the pool's user property ``name``."""
+    _run("zfs", "inherit", name, POOL)
+
+
 def user_property(name: str) -> str | None:
     """Return the pool's user property ``name``, or None if it is not set.
 

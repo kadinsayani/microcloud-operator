@@ -22,6 +22,7 @@ closed, so the service restarts the OSDs after it opens a disk. LXD mounts the
 pool once its key is loaded.
 """
 
+import functools
 import json
 import logging
 import subprocess
@@ -93,17 +94,68 @@ class _Keys:
                 ) from exc
             raise
 
-    def luks(self, uuid: str) -> bytes:
-        token = luks.read_token(luks.device_path(uuid))
-        if token is not None:
-            return self.unwrap(token[1], luks.KEY_SIZE)
-        return self.kv(f"{self._config['unit']}/luks/{uuid}", luks.KEY_SIZE)
+    def luks(self, uuid: str) -> list[Callable[[], bytes]]:
+        """Return where the key of ``uuid`` may be, the likeliest first.
 
-    def local(self) -> bytes:
-        wrapped = zfs.user_property(zfs.WRAPPED_KEY)
-        if wrapped is not None:
-            return self.unwrap(wrapped, zfs.KEY_SIZE)
-        return self.kv(f"{self._config['unit']}/zfs/{zfs.POOL}", zfs.KEY_SIZE)
+        Part way through a move to Transit, the token can hold a key that is
+        not in a keyslot yet, while KV still has the one that is.
+        """
+        token = luks.read_token(luks.device_path(uuid))
+        kv = functools.partial(self.kv, f"{self._config['unit']}/luks/{uuid}", luks.KEY_SIZE)
+        if token is None:
+            return [kv]
+        return [functools.partial(self.unwrap, token[1], luks.KEY_SIZE), kv]
+
+    def local(self) -> list[Callable[[], bytes]]:
+        """Return where the pool's key may be, the likeliest first.
+
+        Part way through a move, the key may be the one in "wrapped-key-next".
+        """
+        getters = [
+            functools.partial(self.unwrap, wrapped, zfs.KEY_SIZE)
+            for wrapped in (
+                zfs.user_property(zfs.WRAPPED_KEY),
+                zfs.user_property(zfs.WRAPPED_KEY_NEXT),
+            )
+            if wrapped is not None
+        ]
+        kv = functools.partial(self.kv, f"{self._config['unit']}/zfs/{zfs.POOL}", zfs.KEY_SIZE)
+        return [*getters, kv]
+
+
+def _open(device: str, uuid: str, key: bytes) -> None:
+    try:
+        luks.open_device(device, uuid, key)
+    except luks.LUKSError as exc:
+        raise luks.LUKSError(f"{uuid}: {exc}") from exc
+
+
+def _load_key(key: bytes) -> None:
+    try:
+        zfs.load_key(key)
+    except zfs.ZFSError as exc:
+        raise zfs.ZFSError(f"{zfs.POOL}: {exc}") from exc
+
+
+def _first_that_opens(
+    getters: list[Callable[[], bytes]],
+    use: Callable[[bytes], None],
+    errors: tuple[type[Exception], ...],
+) -> str | None:
+    """Pass each key in turn to ``use`` until one works. Returns why none did."""
+    failures = []
+    for get in getters:
+        try:
+            key = get()
+            try:
+                use(key)
+            finally:
+                del key
+        except (vault_client.VaultError, *errors) as exc:
+            failures.append(str(exc))
+        else:
+            return None
+    return "; ".join(dict.fromkeys(failures))
 
 
 def unlock_once(
@@ -134,15 +186,16 @@ def unlock_once(
     keys = _Keys(config, client_factory)
     for uuid in closed:
         try:
-            key = keys.luks(uuid)
-            try:
-                luks.open_device(luks.device_path(uuid), uuid, key)
-            finally:
-                del key
-        except vault_client.VaultError as exc:
-            failures.append(str(exc))
+            getters = keys.luks(uuid)
         except luks.LUKSError as exc:
             failures.append(f"{uuid}: {exc}")
+            continue
+        device = luks.device_path(uuid)
+        failure = _first_that_opens(
+            getters, functools.partial(_open, device, uuid), (luks.LUKSError,)
+        )
+        if failure:
+            failures.append(failure)
         else:
             logger.info("Opened %s", luks.mapper_name(uuid))
             if opened is not None:
@@ -150,15 +203,11 @@ def unlock_once(
 
     if local:
         try:
-            key = keys.local()
-            try:
-                zfs.load_key(key)
-            finally:
-                del key
-        except vault_client.VaultError as exc:
-            failures.append(str(exc))
+            failure = _first_that_opens(keys.local(), _load_key, (zfs.ZFSError,))
         except zfs.ZFSError as exc:
-            failures.append(f"{zfs.POOL}: {exc}")
+            failure = f"{zfs.POOL}: {exc}"
+        if failure:
+            failures.append(failure)
         else:
             logger.info("Loaded the key of zpool %s", zfs.POOL)
     return failures

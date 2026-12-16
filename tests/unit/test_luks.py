@@ -142,3 +142,33 @@ def test_write_token_replaces_the_earlier_one():
     with patch("luks.subprocess.run", side_effect=[_dump(old), _done()]) as run:
         luks.write_token("/dev/sdb", "vault:v2:def")
     assert run.call_args.args[0][-4:] == ["--token-id", "1", "--token-replace", "/dev/sdb"]
+
+
+def test_key_opens_tells_a_wrong_key_from_a_failure():
+    wrong = subprocess.CalledProcessError(2, [], b"", b"No key available")
+    with patch("luks.subprocess.run", side_effect=wrong):
+        assert not luks.key_opens("/dev/sdb", KEY)
+    broken = subprocess.CalledProcessError(4, [], b"", b"Device /dev/sdb does not exist")
+    with patch("luks.subprocess.run", side_effect=broken), pytest.raises(luks.LUKSError):
+        luks.key_opens("/dev/sdb", KEY)
+
+
+def test_add_key_passes_the_new_key_through_a_pipe():
+    import os
+
+    new = bytes(reversed(range(128)))
+    seen = {}
+
+    def run(command, **kwargs):
+        (fd,) = kwargs["pass_fds"]
+        assert command[-1] == f"/dev/fd/{fd}"
+        seen["new"] = os.read(fd, 256)
+        seen["stdin"] = kwargs["input"]
+        seen["command"] = command
+        return _done()
+
+    with patch("luks.subprocess.run", side_effect=run):
+        luks.add_key("/dev/sdb", KEY, new)
+    assert seen["new"] == new and seen["stdin"] == KEY
+    assert seen["command"][:2] == ["cryptsetup", "luksAddKey"]
+    assert not any(new.hex() in part for part in seen["command"])

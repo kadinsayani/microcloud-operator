@@ -137,3 +137,163 @@ def test_kv_escrow_keys_live_at_the_units_paths():
     assert not keys.luks_keyed(DEV, UUID)
     assert keys.new_local_key() == (b"k" * 32, None)
     assert kv.paths == ["microcloud-0/luks/u1", "microcloud-0/zfs/local"]
+
+
+OLD = b"o" * 128
+
+
+class KV:
+    def __init__(self, keys):
+        self.keys = dict(keys)
+
+    def kv_read(self, mount, path):
+        return {"key": "x"} if path in self.keys else None
+
+    def read_key(self, mount, path, size):
+        if path not in self.keys:
+            raise vault_client.VaultError(f"No key at {mount}/{path}", 404)
+        return self.keys[path]
+
+    def kv_destroy(self, mount, path):
+        self.keys.pop(path, None)
+
+
+class Header:
+    """The keyslots of one LUKS header, patched into luks."""
+
+    def __init__(self, slots):
+        self.slots = list(slots)
+        self.added = []
+
+    def key_opens(self, device, key):
+        return key in self.slots
+
+    def add_key(self, device, key, new_key):
+        assert key in self.slots
+        self.added.append(new_key)
+        self.slots.append(new_key)
+
+    def remove_key(self, device, key):
+        self.slots.remove(key)
+
+
+@pytest.fixture
+def header(disk):
+    state = Header([OLD])
+    with (
+        patch.object(luks, "key_opens", side_effect=state.key_opens),
+        patch.object(luks, "add_key", side_effect=state.add_key),
+        patch.object(luks, "remove_key", side_effect=state.remove_key),
+    ):
+        yield state
+
+
+def _kv(path="microcloud-0/luks/u1", key=OLD):
+    client = KV({path: key})
+    return client, escrow.KVEscrow(client, "charm-microcloud-storage", "microcloud-0")
+
+
+def test_a_disk_moves_from_its_kv_key_to_a_wrapped_one(keys, disk, header):
+    client, kv = _kv()
+    assert escrow.luks_in_kv(DEV)
+    escrow.move_luks(keys, kv, DEV, UUID)
+
+    new = bytes.fromhex(disk.tokens[DEV][len("vault:v1:") :])
+    assert header.slots == [new]
+    assert client.keys == {}
+    assert not escrow.luks_in_kv(DEV)
+
+
+@pytest.mark.parametrize("stop_after", ["token", "add_key", "remove_key"])
+def test_a_move_that_stopped_part_way_finishes_on_the_next_pass(keys, disk, header, stop_after):
+    client, kv = _kv()
+    stop = RuntimeError("hook killed")
+    if stop_after == "token":
+        disk_write = luks.write_token.side_effect
+
+        def write_then_stop(device, wrapped):
+            disk_write(device, wrapped)
+            raise stop
+
+        luks.write_token.side_effect = write_then_stop
+    elif stop_after == "add_key":
+        luks.add_key.side_effect = lambda *a: (header.add_key(*a), (_ for _ in ()).throw(stop))
+    else:
+        luks.remove_key.side_effect = lambda *a: (
+            header.remove_key(*a),
+            (_ for _ in ()).throw(stop),
+        )
+    with pytest.raises(RuntimeError):
+        escrow.move_luks(keys, kv, DEV, UUID)
+
+    luks.write_token.side_effect = disk.tokens.__setitem__
+    luks.add_key.side_effect = header.add_key
+    luks.remove_key.side_effect = header.remove_key
+    escrow.move_luks(keys, kv, DEV, UUID)
+
+    new = bytes.fromhex(disk.tokens[DEV][len("vault:v1:") :])
+    assert header.slots == [new]
+    assert header.added == [new]
+    assert client.keys == {}
+
+
+class Pool:
+    def __init__(self, properties, key):
+        self.properties = properties
+        self.key = key
+
+    def key_matches(self, key):
+        return key == self.key
+
+    def change_key(self, key):
+        self.key = key
+
+    def set_user_property(self, name, value):
+        self.properties[name] = value
+
+    def clear_user_property(self, name):
+        self.properties.pop(name, None)
+
+
+@pytest.fixture
+def pool(disk):
+    state = Pool(disk.properties, b"o" * 32)
+    with (
+        patch.object(zfs, "key_matches", side_effect=state.key_matches),
+        patch.object(zfs, "change_key", side_effect=state.change_key),
+        patch.object(zfs, "set_user_property", side_effect=state.set_user_property),
+        patch.object(zfs, "clear_user_property", side_effect=state.clear_user_property),
+    ):
+        yield state
+
+
+def test_the_pool_moves_to_a_wrapped_key(keys, pool):
+    client, kv = _kv("microcloud-0/zfs/local", b"o" * 32)
+    assert escrow.local_in_kv()
+    escrow.move_local(keys, kv)
+    wrapped = pool.properties[zfs.WRAPPED_KEY]
+    assert pool.key == bytes.fromhex(wrapped[len("vault:v1:") :])
+    assert zfs.WRAPPED_KEY_NEXT not in pool.properties
+    assert client.keys == {}
+
+
+def test_a_changed_key_is_not_changed_again(keys, pool):
+    """The pass stopped after change-key, before the rename."""
+    client, kv = _kv("microcloud-0/zfs/local", b"o" * 32)
+    new = b"n" * 32
+    pool.properties[zfs.WRAPPED_KEY_NEXT] = f"vault:v1:{new.hex()}"
+    pool.key = new
+    zfs.change_key.side_effect = AssertionError("must not change the key")
+    escrow.move_local(keys, kv)
+    assert pool.properties == {zfs.WRAPPED_KEY: f"vault:v1:{new.hex()}"}
+    assert client.keys == {}
+
+
+def test_a_next_key_that_never_reached_the_pool_is_applied(keys, pool):
+    """The pass stopped after it set wrapped-key-next, before change-key."""
+    _, kv = _kv("microcloud-0/zfs/local", b"o" * 32)
+    new = b"n" * 32
+    pool.properties[zfs.WRAPPED_KEY_NEXT] = f"vault:v1:{new.hex()}"
+    escrow.move_local(keys, kv)
+    assert pool.key == new
+    assert pool.properties == {zfs.WRAPPED_KEY: f"vault:v1:{new.hex()}"}

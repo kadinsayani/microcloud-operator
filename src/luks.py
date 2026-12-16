@@ -13,6 +13,7 @@ PBKDF: stretching a 128-byte random key adds nothing.
 
 import ctypes
 import json
+import os
 import resource
 import subprocess
 from pathlib import Path
@@ -129,6 +130,79 @@ def open_device(device: str, uuid: str, key: bytes) -> None:
         mapper_name(uuid),
         key=key,
     )
+
+
+# cryptsetup's exit status when no keyslot takes the key.
+_NO_KEY = 2
+
+
+def key_opens(device: str, key: bytes) -> bool:
+    """Return whether ``key`` opens a keyslot of the header on ``device``."""
+    _check_key(key)
+    try:
+        subprocess.run(
+            ["cryptsetup", "open", "--test-passphrase", "--key-file", "-", device],
+            input=key,
+            capture_output=True,
+            check=True,
+            timeout=300,
+        )
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == _NO_KEY:
+            return False
+        detail = exc.stderr.decode(errors="replace").strip() or f"exit status {exc.returncode}"
+        raise LUKSError(f"cryptsetup open: {detail}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LUKSError(f"cryptsetup open: {exc}") from exc
+    return True
+
+
+def add_key(device: str, key: bytes, new_key: bytes) -> None:
+    """Add a keyslot for ``new_key`` to the header on ``device``, unlocked with ``key``.
+
+    ``key`` goes on stdin and ``new_key`` through a pipe, so neither is in
+    argv or a file. The keyslot is as cheap as luksFormat's: the keys are
+    random, so a slow KDF adds nothing.
+    """
+    _check_key(key)
+    _check_key(new_key)
+    read_end, write_end = os.pipe()
+    try:
+        # 128 bytes fit in the pipe's buffer, so this never blocks.
+        os.write(write_end, new_key)
+        os.close(write_end)
+        write_end = -1
+        command = [
+            "cryptsetup",
+            "luksAddKey",
+            "--batch-mode",
+            "--pbkdf",
+            "pbkdf2",
+            "--pbkdf-force-iterations",
+            "1000",
+            "--key-file",
+            "-",
+            device,
+            f"/dev/fd/{read_end}",
+        ]
+        subprocess.run(
+            command, input=key, pass_fds=(read_end,), capture_output=True, check=True, timeout=300
+        )
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.decode(errors="replace").strip() or f"exit status {exc.returncode}"
+        raise LUKSError(f"cryptsetup luksAddKey: {detail}") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise LUKSError(f"cryptsetup luksAddKey: {exc}") from exc
+    finally:
+        os.close(read_end)
+        if write_end != -1:
+            os.close(write_end)
+
+
+def remove_key(device: str, key: bytes) -> None:
+    """Remove the keyslot that ``key`` opens from the header on ``device``."""
+    _check_key(key)
+    _cryptsetup("luksRemoveKey", "--batch-mode", "--key-file", "-", device, key=key)
 
 
 def read_token(device: str) -> tuple[int, str] | None:

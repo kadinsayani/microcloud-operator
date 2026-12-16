@@ -14,6 +14,8 @@ back, what is that key, and give a new key for a new header or pool.
 - ``KVEscrow`` stores each key in the unit's part of the KV mount, as the
   interim before Transit.
 
+``move_luks`` and ``move_local`` move keys from KV to Transit.
+
 A new LUKS key's wrapped form waits in a root-only file under PENDING_DIR
 from before ``luksFormat`` until the token is written, so a hook that stops
 in between leaves a header whose key the next pass gets back. The pool
@@ -84,6 +86,14 @@ class KVEscrow:
         key = self._client.get_or_create_key(self._mount, local_path(self._unit), zfs.KEY_SIZE)
         return key, None
 
+    def destroy_luks(self, uuid: str) -> None:
+        """Delete every version of the key of the header ``uuid``."""
+        self._client.kv_destroy(self._mount, luks_path(self._unit, uuid))
+
+    def destroy_local(self) -> None:
+        """Delete every version of the pool's key."""
+        self._client.kv_destroy(self._mount, local_path(self._unit))
+
 
 class TransitEscrow:
     """Keys wrapped by the unit's Transit key, the wrapped key kept on the disk."""
@@ -102,13 +112,18 @@ class TransitEscrow:
         self._key_name = key_name
         self._pending_dir = pending_dir
 
-    def _unwrap(self, wrapped: str, size: int) -> bytes:
+    def wrap_new(self, size: int) -> tuple[bytes, str]:
+        """Return a new random key of ``size`` bytes and its wrapped form."""
+        return self._client.wrap_new_key(self._mount, self._key_name, size)
+
+    def unwrap(self, wrapped: str, size: int) -> bytes:
+        """Return the key ``wrapped`` holds."""
         return self._client.transit_decrypt(self._mount, self._key_name, wrapped, size)
 
-    def _ours(self, wrapped: str, size: int) -> bool:
+    def ours(self, wrapped: str, size: int) -> bool:
         """Return whether this unit's Transit key unwraps ``wrapped``."""
         try:
-            key = self._unwrap(wrapped, size)
+            key = self.unwrap(wrapped, size)
         except vault_client.VaultError as exc:
             if exc.status == _NOT_OURS:
                 return False
@@ -132,21 +147,21 @@ class TransitEscrow:
     def luks_keyed(self, device: str, uuid: str) -> bool:
         """Return whether the header's token, or its pending key, unwraps with this unit's key."""
         wrapped = self._wrapped_luks(device, uuid)
-        return wrapped is not None and self._ours(wrapped, luks.KEY_SIZE)
+        return wrapped is not None and self.ours(wrapped, luks.KEY_SIZE)
 
     def luks_key(self, device: str, uuid: str) -> bytes:
         """Return the key of the header ``uuid``, writing its token first if it is pending."""
         wrapped = self._wrapped_luks(device, uuid)
         if wrapped is None:
             raise vault_client.VaultError(f"No wrapped key for LUKS volume {uuid}", 404)
-        key = self._unwrap(wrapped, luks.KEY_SIZE)
+        key = self.unwrap(wrapped, luks.KEY_SIZE)
         if luks.read_token(device) is None:
             self.committed(device, uuid)
         return key
 
     def new_luks_key(self, device: str, uuid: str) -> bytes:
         """Return a new key for a header ``uuid``, its wrapped form kept until the token exists."""
-        key, wrapped = self._client.wrap_new_key(self._mount, self._key_name, luks.KEY_SIZE)
+        key, wrapped = self.wrap_new(luks.KEY_SIZE)
         _write_private(self._pending_file(uuid), wrapped)
         return key
 
@@ -161,18 +176,89 @@ class TransitEscrow:
     def local_keyed(self) -> bool:
         """Return whether the pool's wrapped key unwraps with this unit's key."""
         wrapped = zfs.user_property(zfs.WRAPPED_KEY)
-        return wrapped is not None and self._ours(wrapped, zfs.KEY_SIZE)
+        return wrapped is not None and self.ours(wrapped, zfs.KEY_SIZE)
 
     def local_key(self) -> bytes:
         """Return the pool's key."""
         wrapped = zfs.user_property(zfs.WRAPPED_KEY)
         if wrapped is None:
             raise vault_client.VaultError(f"zpool {zfs.POOL} has no wrapped key", 404)
-        return self._unwrap(wrapped, zfs.KEY_SIZE)
+        return self.unwrap(wrapped, zfs.KEY_SIZE)
 
     def new_local_key(self) -> tuple[bytes, str | None]:
         """Return a new pool key and its wrapped form, once Vault has unwrapped it."""
-        return self._client.wrap_new_key(self._mount, self._key_name, zfs.KEY_SIZE)
+        return self.wrap_new(zfs.KEY_SIZE)
+
+
+def luks_in_kv(device: str) -> bool:
+    """Return whether the header on ``device`` has no wrapped key yet."""
+    return luks.read_token(device) is None
+
+
+def local_in_kv() -> bool:
+    """Return whether the pool has no wrapped key yet."""
+    return zfs.user_property(zfs.WRAPPED_KEY) is None
+
+
+def move_luks(transit: TransitEscrow, kv: KVEscrow, device: str, uuid: str) -> None:
+    """Move the header ``uuid`` from its KV key to a new key wrapped by Transit.
+
+    Each step is skipped when an earlier pass did it, so a hook that stops
+    anywhere leaves a disk that the next pass, and the unlock service, open:
+    1. Write the new key's wrapped form to the token. The token never holds
+       a key that is in no keyslot for long, and the unlock service falls
+       back to KV when it does not open the disk.
+    2. Add a keyslot for the new key, unlocked with the KV key.
+    3. Check that the new key opens the header.
+    4. Remove the KV key's keyslot, then delete the KV key.
+    """
+    token = luks.read_token(device)
+    if token is None:
+        new_key, wrapped = transit.wrap_new(luks.KEY_SIZE)
+        luks.write_token(device, wrapped)
+    else:
+        new_key = transit.unwrap(token[1], luks.KEY_SIZE)
+    try:
+        old_kept = kv.luks_keyed(device, uuid)
+        if not luks.key_opens(device, new_key):
+            old_key = kv.luks_key(device, uuid)
+            luks.add_key(device, old_key, new_key)
+            del old_key
+            if not luks.key_opens(device, new_key):
+                raise luks.LUKSError(f"the new key of {uuid} does not open it")
+        if old_kept:
+            old_key = kv.luks_key(device, uuid)
+            if luks.key_opens(device, old_key):
+                luks.remove_key(device, old_key)
+            del old_key
+            kv.destroy_luks(uuid)
+    finally:
+        del new_key
+
+
+def move_local(transit: TransitEscrow, kv: KVEscrow) -> None:
+    """Move the pool from its KV key to a new key wrapped by Transit.
+
+    The new key's wrapped form is the "wrapped-key-next" property until
+    "zfs change-key" has made it the pool's key; then the property is renamed
+    to "wrapped-key", and the KV key deleted. A pass that finds the next
+    property checks it against the pool before it changes the key again.
+    """
+    if zfs.user_property(zfs.WRAPPED_KEY) is None:
+        pending = zfs.user_property(zfs.WRAPPED_KEY_NEXT)
+        if pending is not None and transit.ours(pending, zfs.KEY_SIZE):
+            new_key = transit.unwrap(pending, zfs.KEY_SIZE)
+        else:
+            new_key, pending = transit.wrap_new(zfs.KEY_SIZE)
+            zfs.set_user_property(zfs.WRAPPED_KEY_NEXT, pending)
+        try:
+            if not zfs.key_matches(new_key):
+                zfs.change_key(new_key)
+        finally:
+            del new_key
+        zfs.set_user_property(zfs.WRAPPED_KEY, pending)
+        zfs.clear_user_property(zfs.WRAPPED_KEY_NEXT)
+    kv.destroy_local()
 
 
 def _write_private(path: Path, content: str) -> None:

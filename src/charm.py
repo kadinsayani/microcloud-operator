@@ -1151,7 +1151,13 @@ class MicroCloudCharm(ops.CharmBase):
         are on their way: new disks never go to KV after that. KV otherwise.
         """
         transit = self._vault_transit.relation() is not None
-        requirer = self._vault_transit if transit else self._vault
+        return self._escrow_for(self._vault_transit if transit else self._vault)
+
+    def _escrow_for(
+        self, requirer: vault.VaultKv
+    ) -> tuple[escrow.KVEscrow | escrow.TransitEscrow | None, str | None]:
+        """Return the escrow of ``requirer``'s relation, logged in, or the problem."""
+        transit = requirer.backend == vault.BACKEND_TRANSIT
         credentials = requirer.credentials()
         if credentials is None:
             return None, Transient(f"Waiting for {requirer.relation_name} credentials")
@@ -1163,6 +1169,48 @@ class MicroCloudCharm(ops.CharmBase):
         if transit:
             return escrow.TransitEscrow(client, credentials.mount, credentials.key_name), None
         return escrow.KVEscrow(client, credentials.mount, vault.key_prefix(self.unit.name)), None
+
+    def _move_keys_to_transit(self) -> None:
+        """Move the keys of this unit's enrolled storage from Vault KV to Transit.
+
+        Every pass finds what is left from the disks themselves: a header
+        without a token, a pool without a wrapped key. Each move is
+        idempotent, so a failed pass is picked up by the next one.
+        """
+        devices_left = [
+            (uuid, luks.device_path(uuid))
+            for uuid in storage_unlock.enrolled()
+            if escrow.luks_in_kv(luks.device_path(uuid))
+        ]
+        local_left = storage_unlock.local_enrolled() and escrow.local_in_kv()
+        count = len(devices_left) + int(local_left)
+        if not count:
+            return
+        if self._vault_transit.relation() is None:
+            self._vault_notes.append("keys in interim Vault KV")
+            return
+        transit, problem = self._escrow_for(self._vault_transit)
+        if problem is None:
+            kv, problem = self._escrow_for(self._vault)
+        if problem is not None:
+            self._vault_notes.append(f"cannot move keys to Vault Transit: {problem}")
+            return
+
+        self.unit.status = ops.MaintenanceStatus(f"Moving {count} keys to Vault Transit")
+        try:
+            luks.protect_memory()
+        except OSError as exc:
+            logger.warning("Cannot lock memory before handling keys: %s", exc)
+        try:
+            for uuid, device in devices_left:
+                escrow.move_luks(transit, kv, device, uuid)
+                logger.info("Moved the key of %s to Vault Transit", uuid)
+            if local_left:
+                escrow.move_local(transit, kv)
+                logger.info("Moved the key of zpool %s to Vault Transit", zfs.POOL)
+        except (vault_client.VaultError, luks.LUKSError, zfs.ZFSError) as exc:
+            logger.error("Cannot move keys to Vault Transit: %s", exc)
+            self._vault_notes.append(f"cannot move keys to Vault Transit: {exc}")
 
     def _vault_related(self) -> bool:
         """Return whether either Vault relation exists."""
@@ -1414,6 +1462,8 @@ class MicroCloudCharm(ops.CharmBase):
                     storage_unlock.start()
                 except storage_unlock.StorageUnlockError as exc:
                     logger.error("Cannot start the storage unlock service: %s", exc)
+            else:
+                self._move_keys_to_transit()
             return (
                 zfs.POOL if local else "",
                 self._opened_ceph_paths(ceph_disks) if ceph_disks else ceph,

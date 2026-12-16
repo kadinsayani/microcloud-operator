@@ -197,3 +197,19 @@ def test_an_unset_user_property_is_none(snap):
         assert zfs.user_property(zfs.WRAPPED_KEY) is None
     with patch("zfs.subprocess.run", return_value=_done(b"vault:v1:abc\n")):
         assert zfs.user_property(zfs.WRAPPED_KEY) == "vault:v1:abc"
+
+
+def test_key_matches_tells_a_wrong_key_from_a_failure(snap):
+    wrong = subprocess.CalledProcessError(255, [], b"", b"Key load error: Incorrect key provided")
+    with patch("zfs.subprocess.run", side_effect=wrong):
+        assert not zfs.key_matches(KEY)
+    with patch("zfs.subprocess.run", return_value=_done()) as run:
+        assert zfs.key_matches(KEY)
+    assert run.call_args.args[0][3:] == ["zfs", "load-key", "-n", "-L", "prompt", "local"]
+
+
+def test_change_key_reads_the_new_key_on_stdin(snap):
+    with patch("zfs.subprocess.run", return_value=_done()) as run:
+        zfs.change_key(KEY)
+    assert run.call_args.args[0][3:5] == ["zfs", "change-key"]
+    assert run.call_args.kwargs["input"] == KEY

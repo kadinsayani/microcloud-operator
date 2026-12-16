@@ -448,6 +448,30 @@ def test_the_pool_key_is_unwrapped_from_its_property(config_dir, pool, opened):
 def test_a_token_without_transit_settings_is_a_failure(config_dir, opened):
     opened.tokens[f"/dev/disk/by-uuid/{A}"] = "vault:v1:" + KEY.hex()
     assert unlock_service.unlock_once(FakeClient(keys={B: KEY})) == [
-        "no vault-transit settings for the enrolled storage"
+        "no vault-transit settings for the enrolled storage; "
+        f"key charm-microcloud-storage/microcloud-0/luks/{A} missing from Vault"
     ]
     assert opened == {B}
+
+
+def test_a_token_whose_key_is_in_no_keyslot_yet_falls_back_to_kv(config_dir, opened):
+    """The move stopped after it wrote the token, before it added the keyslot."""
+    _with_transit(config_dir)
+    opened.tokens[f"/dev/disk/by-uuid/{A}"] = "vault:v1:" + (b"\x07" * 128).hex()
+
+    def open_device(device, uuid, key):
+        if key != KEY:
+            raise luks.LUKSError("cryptsetup open: No key available with this passphrase.")
+        opened.add(uuid)
+
+    opened.open_device.side_effect = open_device
+    assert unlock_service.unlock_once(FakeClient()) == []
+    assert opened == {A, B}
+
+
+def test_the_pool_key_may_be_the_next_one_part_way_through_a_move(config_dir, pool, opened):
+    _with_transit(config_dir)
+    new = b"\x09" * 32
+    pool.properties["com.canonical.microcloud:wrapped-key-next"] = "vault:v1:" + new.hex()
+    assert unlock_service.unlock_once(FakeClient()) == []
+    assert pool.keys == [new]

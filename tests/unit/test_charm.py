@@ -495,11 +495,13 @@ class TestEncryptedStorage:
             else None
         )
         stub._vault.relation_name = "vault-kv"
+        stub._vault.backend = "kv"
         # transit: None for no relation, else the credentials it has sent (or False).
-        stub._vault_transit = MagicMock(relation_name="vault-transit")
+        stub._vault_transit = MagicMock(relation_name="vault-transit", backend="transit")
         stub._vault_transit.relation.return_value = None if transit is None else MagicMock()
         stub._vault_transit.credentials.return_value = transit or None
         stub._escrow.side_effect = lambda: MicroCloudCharm._escrow(stub)
+        stub._escrow_for.side_effect = lambda requirer: MicroCloudCharm._escrow_for(stub, requirer)
         stub._vault_related.side_effect = lambda: MicroCloudCharm._vault_related(stub)
         stub._opened_ceph_paths.side_effect = lambda paths: MicroCloudCharm._opened_ceph_paths(
             stub, paths
@@ -3500,3 +3502,62 @@ class TestDPUs:
         ):
             problem = MicroCloudCharm._reconcile_dpu_agent_address(stub)
         assert isinstance(problem, Transient)
+
+
+class TestMoveKeysToTransit:
+    def _run(self, *, transit=True, in_kv=("u1",), local=False, problem=None, error=None):
+        from charm import MicroCloudCharm
+
+        stub = MagicMock(spec=MicroCloudCharm)
+        stub._vault_notes = []
+        stub._vault = MagicMock()
+        stub._vault_transit = MagicMock()
+        stub._vault_transit.relation.return_value = MagicMock() if transit else None
+        stub._escrow_for.side_effect = lambda requirer: (
+            (None, problem) if problem else (MagicMock(name=str(requirer)), None)
+        )
+        with (
+            patch("charm.storage_unlock.enrolled", return_value=["u1", "u2"]),
+            patch("charm.storage_unlock.local_enrolled", return_value=bool(local)),
+            patch(
+                "charm.escrow.luks_in_kv",
+                side_effect=lambda device: device.rsplit("/", 1)[1] in in_kv,
+            ),
+            patch("charm.escrow.local_in_kv", return_value=bool(local)),
+            patch("charm.escrow.move_luks", side_effect=error) as move_luks,
+            patch("charm.escrow.move_local") as move_local,
+            patch("charm.luks.protect_memory"),
+        ):
+            MicroCloudCharm._move_keys_to_transit(stub)
+        return stub, move_luks, move_local
+
+    def test_nothing_left_in_kv(self):
+        stub, move_luks, _ = self._run(in_kv=())
+        move_luks.assert_not_called()
+        assert stub._vault_notes == []
+
+    def test_kv_keys_are_reported_without_vault_transit(self):
+        stub, move_luks, _ = self._run(transit=False)
+        move_luks.assert_not_called()
+        assert stub._vault_notes == ["keys in interim Vault KV"]
+
+    def test_moves_each_disk_and_the_pool(self):
+        stub, move_luks, move_local = self._run(local=True)
+        assert [c.args[2:] for c in move_luks.call_args_list] == [("/dev/disk/by-uuid/u1", "u1")]
+        move_local.assert_called_once()
+        assert stub.unit.status == ops.MaintenanceStatus("Moving 2 keys to Vault Transit")
+        assert stub._vault_notes == []
+
+    def test_waits_for_both_relations_credentials(self):
+        stub, move_luks, _ = self._run(problem="Waiting for vault-kv credentials")
+        move_luks.assert_not_called()
+        assert stub._vault_notes == [
+            "cannot move keys to Vault Transit: Waiting for vault-kv credentials"
+        ]
+
+    def test_a_failed_move_is_a_note_for_the_next_pass(self):
+        import luks
+
+        stub, _, move_local = self._run(local=True, error=luks.LUKSError("busy"))
+        move_local.assert_not_called()
+        assert stub._vault_notes == ["cannot move keys to Vault Transit: busy"]
