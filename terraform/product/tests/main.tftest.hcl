@@ -268,11 +268,60 @@ run "an_explicit_storage_encryption_wins_over_vault" {
   }
 }
 
+run "vault_transit_relates_and_turns_on_vault_encryption" {
+  command = plan
+
+  variables {
+    microcloud    = { base = "ubuntu@26.04" }
+    vault_transit = { url = "admin/vault.vault-transit", controller = "infra" }
+  }
+
+  assert {
+    condition = (
+      length(juju_integration.vault_kv) == 0 &&
+      contains([for app in juju_integration.vault_transit[0].application : app.endpoint], "vault-transit") &&
+      contains([for app in juju_integration.vault_transit[0].application : app.offer_url], "admin/vault.vault-transit") &&
+      contains([for app in juju_integration.vault_transit[0].application : app.offering_controller], "infra")
+    )
+    error_message = "MicroCloud should relate to the vault-transit offer over vault-transit only"
+  }
+
+  assert {
+    condition     = module.microcloud.application.config["storage-encryption"] == "vault"
+    error_message = "a vault-transit integration should turn on vault storage encryption"
+  }
+}
+
+run "both_vault_offers_relate_for_the_move" {
+  command = plan
+
+  variables {
+    microcloud    = { base = "ubuntu@26.04" }
+    vault         = { url = "admin/vault.vault-kv" }
+    vault_transit = { url = "admin/vault.vault-transit" }
+  }
+
+  assert {
+    condition     = length(juju_integration.vault_kv) == 1 && length(juju_integration.vault_transit) == 1
+    error_message = "both Vault offers should be related while keys move to Transit"
+  }
+}
+
+run "rejects_vault_transit_on_24_04" {
+  command = plan
+
+  variables {
+    vault_transit = { url = "admin/vault.vault-transit" }
+  }
+
+  expect_failures = [var.vault_transit]
+}
+
 run "no_vault_no_integration" {
   command = plan
 
   assert {
-    condition     = length(juju_integration.vault_kv) == 0 && length(setintersection(keys(module.microcloud.application.config), ["storage-encryption", "snap-channel-lxd"])) == 0
+    condition     = length(juju_integration.vault_kv) == 0 && length(juju_integration.vault_transit) == 0 && length(setintersection(keys(module.microcloud.application.config), ["storage-encryption", "snap-channel-lxd"])) == 0
     error_message = "without vault there should be no integration, storage-encryption or snap-channel-lxd"
   }
 }

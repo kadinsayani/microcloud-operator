@@ -247,3 +247,34 @@ variable "vault" {
     error_message = "Storage encryption with Vault needs Ubuntu 26.04; set microcloud.base = \"ubuntu@26.04\"."
   }
 }
+
+variable "vault_transit" {
+  description = <<-EOT
+    A vault-transit offer from the vault charm, in the same shape as vault,
+    to wrap MicroCloud's storage encryption keys with a Transit key per unit.
+    It turns on vault storage encryption as vault does, and needs Ubuntu
+    26.04. Set it with or without vault: with both, units move the keys
+    they keep in KV to Transit, and vault can be removed once they have.
+  EOT
+  type = object({
+    kind       = optional(string, "offer")
+    url        = string
+    controller = optional(string)
+  })
+  default = null
+
+  validation {
+    condition     = var.vault_transit == null ? true : var.vault_transit.kind == "offer"
+    error_message = "The vault_transit integration must be of kind \"offer\"."
+  }
+
+  validation {
+    condition     = var.vault_transit == null ? true : can(regex("^([^:/\\s]+/)?[^:/.\\s]+\\.[^:/.\\s]+$", var.vault_transit.url))
+    error_message = "The vault_transit offer url must not have a controller prefix, e.g. \"admin/vault.vault-transit\"; name another controller with controller."
+  }
+
+  validation {
+    condition     = var.vault_transit == null ? true : var.microcloud.base == "ubuntu@26.04"
+    error_message = "Storage encryption with Vault needs Ubuntu 26.04; set microcloud.base = \"ubuntu@26.04\"."
+  }
+}

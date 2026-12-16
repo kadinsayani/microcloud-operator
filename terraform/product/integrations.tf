@@ -104,3 +104,19 @@ resource "juju_integration" "vault_kv" {
     offering_controller = var.vault.controller
   }
 }
+
+resource "juju_integration" "vault_transit" {
+  count = var.vault_transit != null ? 1 : 0
+
+  model_uuid = local.model_uuid
+
+  application {
+    name     = module.microcloud.requires.vault_transit.name
+    endpoint = module.microcloud.requires.vault_transit.endpoint
+  }
+
+  application {
+    offer_url           = var.vault_transit.url
+    offering_controller = var.vault_transit.controller
+  }
+}

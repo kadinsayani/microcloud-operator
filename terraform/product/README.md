@@ -15,8 +15,8 @@ What it adds over the charm module:
 - **`risk`**, one knob for every charm's channel.
 - **COS.** Given COS offers, it deploys an `opentelemetry-collector`
   subordinate on every MicroCloud machine and relates it to them.
-- **Vault.** Given a `vault-kv` offer, it relates MicroCloud to it and turns
-  on storage encryption with keys in Vault.
+- **Vault.** Given a `vault-transit` or `vault-kv` offer, it relates
+  MicroCloud to it and turns on storage encryption with keys in Vault.
 
 ## Usage
 
@@ -145,6 +145,18 @@ extension that vault mode needs until an LXD release has it. The
 [charm's README](../../README.md#vault) describes what vault mode does to
 each disk.
 
+Once the `vault` charm offers `vault-transit`, give that offer as
+`vault_transit` instead, in the same shape. Each unit then wraps its keys
+with a Transit key of its own and keeps the wrapped keys on its disks. To
+move a deployment from KV, set both: units move their keys while both
+offers are related, and show `keys in interim Vault KV` until they can.
+Remove `vault` once no unit shows `Moving <n> keys to Vault Transit`:
+
+```hcl
+  vault         = { url = "admin/vault.vault-kv" }
+  vault_transit = { url = "admin/vault.vault-transit" }
+```
+
 ## How the COS wiring works
 
 The COS stack lives in a Kubernetes model, so everything leaving the MicroCloud
@@ -259,6 +271,7 @@ module; the `metadata` output reports it.
 | [juju_integration.microcloud_cos_agent](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
 | [juju_integration.microcloud_logging](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
 | [juju_integration.vault_kv](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
+| [juju_integration.vault_transit](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/integration) | resource |
 | [juju_model.microcloud](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/model) | resource |
 | [juju_storage_pool.microcloud](https://registry.terraform.io/providers/juju/juju/latest/docs/resources/storage_pool) | resource |
 | [terraform_data.deployed_at](https://registry.terraform.io/providers/hashicorp/terraform/latest/docs/resources/data) | resource |
@@ -278,6 +291,7 @@ module; the `metadata` output reports it.
 | <a name="input_risk"></a> [risk](#input\_risk) | Risk every charm is deployed from, unless its own channel is set. The<br/>MicroCloud charm is only published to edge so far. | `string` | `"edge"` | no |
 | <a name="input_storage_pools"></a> [storage\_pools](#input\_storage\_pools) | Juju storage pools to create in the model, keyed by name, for<br/>microcloud.storage\_directives to refer to. On MAAS, e.g.<br/>{ maas-ceph = { storage\_provider = "maas", attributes = { tags = "ceph" } } }. | <pre>map(object({<br/>    storage_provider = string<br/>    attributes       = optional(map(string))<br/>  }))</pre> | `{}` | no |
 | <a name="input_vault"></a> [vault](#input\_vault) | A vault-kv offer from the vault charm, in CC008's external integration<br/>shape, to keep MicroCloud's storage encryption keys in. Setting it<br/>relates MicroCloud to the offer and sets the charm's storage-encryption<br/>to "vault" unless microcloud.config sets it. Vault mode needs Ubuntu<br/>26.04, so microcloud.base must be "ubuntu@26.04". Takes the offer url,<br/>and controller when the offer lives on another controller; that name<br/>must be configured in the provider's offering\_controllers. Only kind<br/>"offer" is supported. | <pre>object({<br/>    kind       = optional(string, "offer")<br/>    url        = string<br/>    controller = optional(string)<br/>  })</pre> | `null` | no |
+| <a name="input_vault_transit"></a> [vault\_transit](#input\_vault\_transit) | A vault-transit offer from the vault charm, in the same shape as vault,<br/>to wrap MicroCloud's storage encryption keys with a Transit key per unit.<br/>It turns on vault storage encryption as vault does, and needs Ubuntu<br/>26.04. Set it with or without vault: with both, units move the keys<br/>they keep in KV to Transit, and vault can be removed once they have. | <pre>object({<br/>    kind       = optional(string, "offer")<br/>    url        = string<br/>    controller = optional(string)<br/>  })</pre> | `null` | no |
 
 ## Outputs
 

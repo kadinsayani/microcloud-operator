@@ -45,5 +45,10 @@ output "requires" {
       name     = juju_application.microcloud.name
       endpoint = "vault-kv"
     }
+    vault_transit = {
+      kind     = "endpoint"
+      name     = juju_application.microcloud.name
+      endpoint = "vault-transit"
+    }
   }
 }
